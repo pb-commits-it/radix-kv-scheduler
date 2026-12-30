@@ -45,6 +45,10 @@ pub enum ErrorCode {
     ErrQuotaExceeded,
     ErrLimitSimTicks,
     ErrInvalidTierConfig,
+    ErrInvalidDisaggConfig,
+    ErrDuplicateRequest,
+    ErrLimitRequests,
+    ErrRequestExceedsCapacity,
     ErrInvariantViolation,
     ErrOracleMismatch,
 }
@@ -95,6 +99,10 @@ impl ErrorCode {
             Self::ErrQuotaExceeded => "ERR_QUOTA_EXCEEDED",
             Self::ErrLimitSimTicks => "ERR_LIMIT_SIM_TICKS",
             Self::ErrInvalidTierConfig => "ERR_INVALID_TIER_CONFIG",
+            Self::ErrInvalidDisaggConfig => "ERR_INVALID_DISAGG_CONFIG",
+            Self::ErrDuplicateRequest => "ERR_DUPLICATE_REQUEST",
+            Self::ErrLimitRequests => "ERR_LIMIT_REQUESTS",
+            Self::ErrRequestExceedsCapacity => "ERR_REQUEST_EXCEEDS_CAPACITY",
             Self::ErrInvariantViolation => "ERR_INVARIANT_VIOLATION",
             Self::ErrOracleMismatch => "ERR_ORACLE_MISMATCH",
         }
@@ -118,7 +126,8 @@ impl ErrorCode {
             | Self::ErrLimitBlockSize
             | Self::ErrParseInvalidPolicy
             | Self::ErrInvalidTenantConfig
-            | Self::ErrInvalidTierConfig => 5,
+            | Self::ErrInvalidTierConfig
+            | Self::ErrInvalidDisaggConfig => 5,
             Self::ErrLimitCommands
             | Self::ErrParseUnknownCmd
             | Self::ErrParseArity
@@ -141,7 +150,10 @@ impl ErrorCode {
             | Self::ErrLimitTenants
             | Self::ErrLimitQueueFull
             | Self::ErrQuotaExceeded
-            | Self::ErrLimitSimTicks => 7,
+            | Self::ErrLimitSimTicks
+            | Self::ErrDuplicateRequest
+            | Self::ErrLimitRequests
+            | Self::ErrRequestExceedsCapacity => 7,
             Self::ErrInvariantViolation | Self::ErrOracleMismatch => 8,
         }
     }

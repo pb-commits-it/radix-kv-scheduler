@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod disagg;
 pub mod error;
 pub mod grammar;
 pub mod json;
@@ -10,6 +11,14 @@ pub mod sha256;
 pub mod tenant;
 pub mod tiered;
 
+pub use crate::disagg::{
+    ClusterRequest, DisaggCluster, DisaggConfig, DisaggStats, RequestSummary, RoutingStrategy,
+    DECODE_TOKEN_BASE, DECODE_TOKEN_STRIDE, MAX_ARRIVAL_TICK, MAX_CHUNK_TOKEN_BUDGET,
+    MAX_CLUSTER_REQUESTS, MAX_CONCURRENT_PREFILLS_PER_WORKER, MAX_DECODE_BATCH,
+    MAX_DECODE_TOKENS_PER_REQ, MAX_DECODE_WORKERS, MAX_HIT_WEIGHT_BPS, MAX_KV_TRANSFER_BASE_TICKS,
+    MAX_KV_TRANSFER_TICKS_PER_BLOCK, MAX_LOAD_PENALTY_BPS, MAX_LOAD_SKEW_TOKENS,
+    MAX_PREFILL_WORKERS, MAX_TOTAL_DECODE_TOKENS,
+};
 pub use crate::error::{
     ErrorCode, InvariantError, OracleMismatch, ParseError, SchedError, StructuredError,
 };

@@ -391,6 +391,42 @@ impl Scheduler {
         self.reachable_hash_counts.contains_key(&hash)
     }
 
+    /// Strictly iterative read-only aligned prefix walk returning the number of matching
+    /// consecutive full blocks cached from the trie root (zero state mutation).
+    pub fn probe_prefix_hit_blocks(&self, tokens: &[TokenId]) -> u32 {
+        let bs = self.block_size as usize;
+        let mut cursor = 0usize;
+        let mut cur_tip: Option<BlockId> = None;
+        let mut parent_hash = GENESIS_HASH;
+        let mut hits: u32 = 0;
+
+        while tokens.len().saturating_sub(cursor) >= bs {
+            let chunk = &tokens[cursor..cursor + bs];
+            let target_hash = chain_hash(&parent_hash, self.block_size, chunk);
+            let Some(cid) = self.find_reachable_child(cur_tip, target_hash, chunk) else {
+                break;
+            };
+            hits = hits.saturating_add(1);
+            cur_tip = Some(cid);
+            parent_hash = target_hash;
+            cursor += bs;
+        }
+        hits
+    }
+
+    /// Returns the exact count of currently pinned physical blocks (pinned sealed + partial tails).
+    pub fn pinned_block_count(&self) -> u32 {
+        let mut count: u32 = 0;
+        for slot in &self.slots {
+            match slot {
+                Slot::Sealed(b) if b.is_pinned() => count += 1,
+                Slot::Partial(_) => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
     fn inc_reachable_hash(&mut self, hash: ChainHash) {
         let count = self.reachable_hash_counts.entry(hash).or_insert(0);
         *count += 1;
