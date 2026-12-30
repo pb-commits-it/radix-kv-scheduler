@@ -4,6 +4,7 @@ pub mod disagg;
 pub mod error;
 pub mod grammar;
 pub mod json;
+pub mod jsonl;
 pub mod model;
 pub mod oracle;
 pub mod scheduler;
@@ -28,6 +29,13 @@ pub use crate::grammar::{
     MAX_CAPACITY, MAX_COMMANDS, MAX_ID_BYTES, MAX_LINE_BYTES, MAX_TOKENS_PER_CMD, MAX_TOTAL_TOKENS,
     MAX_TRACE_BYTES, MAX_TRACE_LINES, ORACLE_MAX_BLOCK_SIZE, ORACLE_MAX_CAPACITY,
     ORACLE_MAX_COMMANDS, ORACLE_MAX_HANDLE_CMDS, ORACLE_MAX_PREFIX_TOKENS, ORACLE_MAX_TOTAL_TOKENS,
+};
+pub use crate::jsonl::{
+    compare_jsonl, parse_jsonl_trace, replay_jsonl, CompareJsonlDeltas, CompareJsonlOutcome,
+    DisaggCompareDeltas, DisaggReplayOutcome, ParsedJsonlTrace, ReplayOptions, ReplayOutcome,
+    RoutingOverride, TenantCompareDeltas, TenantReplayOutcome, TieredCompareDeltas,
+    TieredReplayOutcome, WorkloadConfig, WorkloadMode, WorkloadRecord, MAX_EXPLICIT_TICK_COUNT,
+    MAX_JSONL_LINE_BYTES, MAX_JSON_DEPTH, MAX_TOTAL_EXPLICIT_TICKS, WORKLOAD_SCHEMA_V1,
 };
 pub use crate::model::{
     BlockId, ChainHash, PartialTailBlock, Policy, SchedulerSnapshot, SealedBlock, SeqHandle, Slot,

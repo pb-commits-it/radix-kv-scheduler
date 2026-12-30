@@ -6,12 +6,14 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use radix_kv_scheduler::json::{
-    escape_stderr_text, write_compare_output, write_run_output, write_stage1_to_6_error,
-    write_validate_ok, CompareDeltas, CompareOutput, PolicyRunOutput,
+    escape_stderr_text, write_compare_jsonl_output, write_compare_output, write_replay_output,
+    write_run_output, write_stage1_to_6_error, write_v2_error, write_validate_ok, CompareDeltas,
+    CompareOutput, PolicyRunOutput,
 };
 use radix_kv_scheduler::{
-    check_oracle_bounds, parse_trace, read_bounded_reader, ErrorCode, FlatOracle, ParsedTrace,
-    Policy, Scheduler, StructuredError, MAX_TRACE_BYTES,
+    check_oracle_bounds, compare_jsonl, parse_jsonl_trace, parse_trace, read_bounded_reader,
+    replay_jsonl, ErrorCode, FlatOracle, ParsedTrace, Policy, ReplayOptions, RoutingOverride,
+    Scheduler, StructuredError, MAX_TRACE_BYTES,
 };
 
 #[cfg(all(
@@ -45,46 +47,73 @@ enum Subcommand {
     Validate {
         trace: String,
     },
+    Replay {
+        trace: String,
+        policy_override: Option<Policy>,
+        routing_override: Option<RoutingOverride>,
+        allow_oom_refusal: bool,
+    },
+    CompareJsonl {
+        trace: String,
+        allow_oom_refusal: bool,
+    },
 }
 
 fn parse_cli_args(
     raw_args: impl IntoIterator<Item = OsString>,
-) -> Result<Subcommand, StructuredError> {
+) -> Result<Subcommand, (bool, StructuredError)> {
     let mut args = Vec::new();
     for raw in raw_args {
         match raw.into_string() {
             Ok(s) => args.push(s),
             Err(_) => {
-                return Err(StructuredError::new(
-                    ErrorCode::ErrCliUsage,
-                    None,
-                    None,
-                    "non-UTF-8 command-line argument",
+                // Non-UTF-8 argv fails pre-dispatch under rkv-sim/v1.
+                return Err((
+                    false,
+                    StructuredError::new(
+                        ErrorCode::ErrCliUsage,
+                        None,
+                        None,
+                        "non-UTF-8 command-line argument",
+                    ),
                 ));
             }
         }
     }
 
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err(StructuredError::new(
-            ErrorCode::ErrCliUsage,
-            None,
-            None,
-            "missing subcommand; expected: run | compare | validate",
+        return Err((
+            false,
+            StructuredError::new(
+                ErrorCode::ErrCliUsage,
+                None,
+                None,
+                "missing subcommand; expected: run | compare | validate | replay | compare-jsonl",
+            ),
         ));
     };
 
-    if !matches!(sub, "run" | "compare" | "validate") {
-        return Err(StructuredError::new(
-            ErrorCode::ErrCliUsage,
-            None,
-            None,
-            format!("unknown subcommand {sub:?}; expected: run | compare | validate"),
+    if !matches!(
+        sub,
+        "run" | "compare" | "validate" | "replay" | "compare-jsonl"
+    ) {
+        return Err((
+            false,
+            StructuredError::new(
+                ErrorCode::ErrCliUsage,
+                None,
+                None,
+                format!(
+                    "unknown subcommand {sub:?}; expected: run | compare | validate | replay | compare-jsonl"
+                ),
+            ),
         ));
     }
 
+    let is_v2 = matches!(sub, "replay" | "compare-jsonl");
     let mut trace: Option<String> = None;
     let mut policy_override: Option<Policy> = None;
+    let mut routing_override: Option<RoutingOverride> = None;
     let mut allow_oom_refusal = false;
     let mut verify_oracle = false;
     let mut seen_allow_oom = false;
@@ -96,117 +125,205 @@ fn parse_cli_args(
         match arg {
             "--trace" => {
                 if trace.is_some() {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliDuplicateFlag,
-                        None,
-                        None,
-                        "duplicate --trace flag",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --trace flag",
+                        ),
                     ));
                 }
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliUsage,
-                        None,
-                        None,
-                        "--trace requires a path or '-'",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUsage,
+                            None,
+                            None,
+                            "--trace requires a path or '-'",
+                        ),
                     ));
                 };
                 trace = Some(val.clone());
             }
             "--policy" => {
-                if sub != "run" {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliUnknownFlag,
-                        None,
-                        None,
-                        format!("--policy is not valid for subcommand {sub}"),
+                if !matches!(sub, "run" | "replay") {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            format!("--policy is not valid for subcommand {sub}"),
+                        ),
                     ));
                 }
                 if policy_override.is_some() {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliDuplicateFlag,
-                        None,
-                        None,
-                        "duplicate --policy flag",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --policy flag",
+                        ),
                     ));
                 }
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliUsage,
-                        None,
-                        None,
-                        "--policy requires flat_lru or prefix_lru",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUsage,
+                            None,
+                            None,
+                            "--policy requires flat_lru or prefix_lru",
+                        ),
                     ));
                 };
                 policy_override = Some(match val.as_str() {
                     "flat_lru" => Policy::FlatLru,
                     "prefix_lru" => Policy::PrefixLru,
                     _ => {
-                        return Err(StructuredError::new(
-                            ErrorCode::ErrCliInvalidPolicy,
-                            None,
-                            None,
-                            format!("invalid --policy {val:?}; expected flat_lru or prefix_lru"),
+                        return Err((
+                            is_v2,
+                            StructuredError::new(
+                                ErrorCode::ErrCliInvalidPolicy,
+                                None,
+                                None,
+                                format!(
+                                    "invalid --policy {val:?}; expected flat_lru or prefix_lru"
+                                ),
+                            ),
                         ));
                     }
                 });
             }
+            "--routing" => {
+                if sub != "replay" {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            format!("--routing is not valid for subcommand {sub}"),
+                        ),
+                    ));
+                }
+                if routing_override.is_some() {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --routing flag",
+                        ),
+                    ));
+                }
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUsage,
+                            None,
+                            None,
+                            "--routing requires round_robin, least_loaded, or prefix_affinity",
+                        ),
+                    ));
+                };
+                let Some(ro) = RoutingOverride::parse_cli(val.as_str()) else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliInvalidRouting,
+                            None,
+                            None,
+                            format!(
+                                "invalid --routing {val:?}; expected round_robin, least_loaded, or prefix_affinity"
+                            ),
+                        ),
+                    ));
+                };
+                routing_override = Some(ro);
+            }
             "--allow-oom-refusal" => {
                 if sub == "validate" {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliUnknownFlag,
-                        None,
-                        None,
-                        "--allow-oom-refusal is not valid for validate",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            "--allow-oom-refusal is not valid for validate",
+                        ),
                     ));
                 }
                 if seen_allow_oom {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliDuplicateFlag,
-                        None,
-                        None,
-                        "duplicate --allow-oom-refusal flag",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --allow-oom-refusal flag",
+                        ),
                     ));
                 }
                 seen_allow_oom = true;
                 allow_oom_refusal = true;
             }
             "--verify-oracle" => {
-                if sub == "validate" {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliUnknownFlag,
-                        None,
-                        None,
-                        "--verify-oracle is not valid for validate",
+                if !matches!(sub, "run" | "compare") {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            format!("--verify-oracle is not valid for {sub}"),
+                        ),
                     ));
                 }
                 if seen_verify_oracle {
-                    return Err(StructuredError::new(
-                        ErrorCode::ErrCliDuplicateFlag,
-                        None,
-                        None,
-                        "duplicate --verify-oracle flag",
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --verify-oracle flag",
+                        ),
                     ));
                 }
                 seen_verify_oracle = true;
                 verify_oracle = true;
             }
             other if other.starts_with('-') => {
-                return Err(StructuredError::new(
-                    ErrorCode::ErrCliUnknownFlag,
-                    None,
-                    None,
-                    format!("unknown flag {other:?}"),
+                return Err((
+                    is_v2,
+                    StructuredError::new(
+                        ErrorCode::ErrCliUnknownFlag,
+                        None,
+                        None,
+                        format!("unknown flag {other:?}"),
+                    ),
                 ));
             }
             other => {
-                return Err(StructuredError::new(
-                    ErrorCode::ErrCliUsage,
-                    None,
-                    None,
-                    format!("unexpected positional argument {other:?}"),
+                return Err((
+                    is_v2,
+                    StructuredError::new(
+                        ErrorCode::ErrCliUsage,
+                        None,
+                        None,
+                        format!("unexpected positional argument {other:?}"),
+                    ),
                 ));
             }
         }
@@ -227,6 +344,16 @@ fn parse_cli_args(
             verify_oracle,
         },
         "validate" => Subcommand::Validate { trace },
+        "replay" => Subcommand::Replay {
+            trace,
+            policy_override,
+            routing_override,
+            allow_oom_refusal,
+        },
+        "compare-jsonl" => Subcommand::CompareJsonl {
+            trace,
+            allow_oom_refusal,
+        },
         _ => unreachable!(),
     })
 }
@@ -448,12 +575,85 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
 
     let sub = match parse_cli_args(raw_args) {
         Ok(s) => s,
-        Err(err) => {
+        Err((is_v2, err)) => {
             emit_stage1_or_2_stderr(&err);
-            let _ = write_stage1_to_6_error(&mut out, &err);
+            if is_v2 {
+                let _ = write_v2_error(&mut out, &err);
+            } else {
+                let _ = write_stage1_to_6_error(&mut out, &err);
+            }
             return err.code.exit_code();
         }
     };
+
+    // Route v2 subcommands (replay, compare-jsonl) separately from byte-frozen v1 paths.
+    match sub {
+        Subcommand::Replay {
+            trace,
+            policy_override,
+            routing_override,
+            allow_oom_refusal,
+        } => {
+            let bytes = match read_trace_input(&trace) {
+                Ok(b) => b,
+                Err(err) => {
+                    emit_stage1_or_2_stderr(&err);
+                    let _ = write_v2_error(&mut out, &err);
+                    return err.code.exit_code();
+                }
+            };
+            let parsed = match parse_jsonl_trace(&bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    let err = e.into_structured();
+                    let _ = write_v2_error(&mut out, &err);
+                    return err.code.exit_code();
+                }
+            };
+            let opts = ReplayOptions {
+                policy_override,
+                routing_override,
+                allow_oom_refusal,
+            };
+            match replay_jsonl(&parsed, &opts) {
+                Ok(outcome) => {
+                    let exit = outcome.exit_code();
+                    let _ = write_replay_output(&mut out, &outcome);
+                    return exit;
+                }
+                Err(err) => {
+                    let _ = write_v2_error(&mut out, &err);
+                    return err.code.exit_code();
+                }
+            }
+        }
+        Subcommand::CompareJsonl {
+            trace,
+            allow_oom_refusal,
+        } => {
+            let bytes = match read_trace_input(&trace) {
+                Ok(b) => b,
+                Err(err) => {
+                    emit_stage1_or_2_stderr(&err);
+                    let _ = write_v2_error(&mut out, &err);
+                    return err.code.exit_code();
+                }
+            };
+            let parsed = match parse_jsonl_trace(&bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    let err = e.into_structured();
+                    let _ = write_v2_error(&mut out, &err);
+                    return err.code.exit_code();
+                }
+            };
+            let cmp = compare_jsonl(&parsed, allow_oom_refusal);
+            let exit = cmp.exit_code;
+            let _ = write_compare_jsonl_output(&mut out, &cmp);
+            return exit;
+        }
+        _ => {}
+    }
 
     let (trace_path, need_oracle_gate) = match &sub {
         Subcommand::Run {
@@ -467,6 +667,7 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
             ..
         } => (trace.as_str(), *verify_oracle),
         Subcommand::Validate { trace } => (trace.as_str(), false),
+        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } => unreachable!(),
     };
 
     let bytes = match read_trace_input(trace_path) {
@@ -537,6 +738,7 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
             );
             exit
         }
+        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } => unreachable!(),
     }
 }
 

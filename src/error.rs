@@ -6,6 +6,7 @@ pub enum ErrorCode {
     ErrCliUnknownFlag,
     ErrCliDuplicateFlag,
     ErrCliInvalidPolicy,
+    ErrCliInvalidRouting,
     ErrIoOpen,
     ErrIoNotRegularFile,
     ErrLimitTraceBytes,
@@ -46,6 +47,12 @@ pub enum ErrorCode {
     ErrLimitSimTicks,
     ErrInvalidTierConfig,
     ErrInvalidDisaggConfig,
+    ErrJsonlSyntax,
+    ErrJsonlDuplicateKey,
+    ErrJsonlMaxDepth,
+    ErrJsonlUnknownField,
+    ErrJsonlInvalidSchema,
+    ErrJsonlInvalidValue,
     ErrDuplicateRequest,
     ErrLimitRequests,
     ErrRequestExceedsCapacity,
@@ -60,6 +67,7 @@ impl ErrorCode {
             Self::ErrCliUnknownFlag => "ERR_CLI_UNKNOWN_FLAG",
             Self::ErrCliDuplicateFlag => "ERR_CLI_DUPLICATE_FLAG",
             Self::ErrCliInvalidPolicy => "ERR_CLI_INVALID_POLICY",
+            Self::ErrCliInvalidRouting => "ERR_CLI_INVALID_ROUTING",
             Self::ErrIoOpen => "ERR_IO_OPEN",
             Self::ErrIoNotRegularFile => "ERR_IO_NOT_REGULAR_FILE",
             Self::ErrLimitTraceBytes => "ERR_LIMIT_TRACE_BYTES",
@@ -100,6 +108,12 @@ impl ErrorCode {
             Self::ErrLimitSimTicks => "ERR_LIMIT_SIM_TICKS",
             Self::ErrInvalidTierConfig => "ERR_INVALID_TIER_CONFIG",
             Self::ErrInvalidDisaggConfig => "ERR_INVALID_DISAGG_CONFIG",
+            Self::ErrJsonlSyntax => "ERR_JSONL_SYNTAX",
+            Self::ErrJsonlDuplicateKey => "ERR_JSONL_DUPLICATE_KEY",
+            Self::ErrJsonlMaxDepth => "ERR_JSONL_MAX_DEPTH",
+            Self::ErrJsonlUnknownField => "ERR_JSONL_UNKNOWN_FIELD",
+            Self::ErrJsonlInvalidSchema => "ERR_JSONL_INVALID_SCHEMA",
+            Self::ErrJsonlInvalidValue => "ERR_JSONL_INVALID_VALUE",
             Self::ErrDuplicateRequest => "ERR_DUPLICATE_REQUEST",
             Self::ErrLimitRequests => "ERR_LIMIT_REQUESTS",
             Self::ErrRequestExceedsCapacity => "ERR_REQUEST_EXCEEDS_CAPACITY",
@@ -113,7 +127,8 @@ impl ErrorCode {
             Self::ErrCliUsage
             | Self::ErrCliUnknownFlag
             | Self::ErrCliDuplicateFlag
-            | Self::ErrCliInvalidPolicy => 1,
+            | Self::ErrCliInvalidPolicy
+            | Self::ErrCliInvalidRouting => 1,
             Self::ErrIoOpen
             | Self::ErrIoNotRegularFile
             | Self::ErrLimitTraceBytes
@@ -127,7 +142,8 @@ impl ErrorCode {
             | Self::ErrParseInvalidPolicy
             | Self::ErrInvalidTenantConfig
             | Self::ErrInvalidTierConfig
-            | Self::ErrInvalidDisaggConfig => 5,
+            | Self::ErrInvalidDisaggConfig
+            | Self::ErrJsonlInvalidSchema => 5,
             Self::ErrLimitCommands
             | Self::ErrParseUnknownCmd
             | Self::ErrParseArity
@@ -135,7 +151,12 @@ impl ErrorCode {
             | Self::ErrParseInvalidToken
             | Self::ErrLimitTokensPerCmd
             | Self::ErrLimitTotalTokens
-            | Self::ErrLimitOracleBounds => 6,
+            | Self::ErrLimitOracleBounds
+            | Self::ErrJsonlSyntax
+            | Self::ErrJsonlDuplicateKey
+            | Self::ErrJsonlMaxDepth
+            | Self::ErrJsonlUnknownField
+            | Self::ErrJsonlInvalidValue => 6,
             Self::ErrDuplicateSeq
             | Self::ErrUnknownSeq
             | Self::ErrLimitActiveSeqs
