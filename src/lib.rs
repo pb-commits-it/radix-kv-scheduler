@@ -11,6 +11,7 @@ pub mod scheduler;
 pub mod sha256;
 pub mod tenant;
 pub mod tiered;
+pub mod workload;
 
 pub use crate::disagg::{
     ClusterRequest, DisaggCluster, DisaggConfig, DisaggStats, RequestSummary, RoutingStrategy,
@@ -55,4 +56,10 @@ pub use crate::tenant::{
 pub use crate::tiered::{
     ColdTierEviction, OffloadPolicy, TierInclusion, TierLatencyModel, TieredConfig, TieredKvCache,
     TieredStats, MAX_COLD_TIER_CAPACITY, MAX_LATENCY_PARAM,
+};
+pub use crate::workload::{
+    generate_disagg_skew_burst, generate_hash_chain_collision_trap, generate_high_fanout_cow_storm,
+    generate_multi_tenant_flood, generate_pathological_comb, generate_tiered_thrash_wave,
+    DisaggWorkload, MultiTenantWorkload, SingleWorkload, SplitMix64, TenantWorkloadStep,
+    TieredWorkload,
 };
