@@ -23,6 +23,7 @@ impl Policy {
 pub struct SealedBlock {
     pub block_id: BlockId,
     pub parent_id: Option<BlockId>,
+    pub parent_hash: ChainHash,
     pub chain_hash: ChainHash,
     pub tokens: Vec<TokenId>,
     pub depth: u32,

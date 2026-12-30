@@ -61,6 +61,39 @@ fn compile_time_mutant() -> Option<Mutant> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedEventKind {
+    PrefixHit,
+    SealDedupMerge,
+    MissAllocated,
+    InPlacePromoted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedEvent {
+    pub kind: SealedEventKind,
+    pub chain_hash: ChainHash,
+    pub parent_hash: ChainHash,
+    pub tokens: Vec<TokenId>,
+    pub depth: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictedBlock {
+    pub chain_hash: ChainHash,
+    pub parent_hash: ChainHash,
+    pub tokens: Vec<TokenId>,
+    pub depth: u32,
+    pub lru_clock: u64,
+    pub orphaned: bool,
+}
+
+#[derive(Default)]
+struct CommitTrace {
+    sealed_events: Vec<SealedEvent>,
+    evicted_blocks: Vec<EvictedBlock>,
+}
+
 enum UndoAction {
     RestoreSeq {
         seq_id: String,
@@ -114,6 +147,8 @@ enum UndoAction {
         prev_parent_id: Option<BlockId>,
         prev_children: Vec<(ChainHash, BlockId)>,
     },
+    IncReachableHash(ChainHash),
+    DecReachableHash(ChainHash),
 }
 
 fn overflow_err(ctx: &str) -> SchedError {
@@ -130,6 +165,7 @@ pub struct Scheduler {
     slots: Vec<Slot>,
     free_blocks: BTreeSet<BlockId>,
     root_children: BTreeSet<(ChainHash, BlockId)>,
+    reachable_hash_counts: BTreeMap<ChainHash, u32>,
     flat_candidates: BTreeSet<(u64, BlockId)>,
     prefix_candidates: BTreeSet<(u64, Reverse<u32>, BlockId)>,
     seqs: BTreeMap<String, SeqHandle>,
@@ -174,6 +210,7 @@ impl Scheduler {
             slots,
             free_blocks,
             root_children: BTreeSet::new(),
+            reachable_hash_counts: BTreeMap::new(),
             flat_candidates: BTreeSet::new(),
             prefix_candidates: BTreeSet::new(),
             seqs: BTreeMap::new(),
@@ -349,12 +386,48 @@ impl Scheduler {
         out
     }
 
+    /// Returns true if any non-orphaned sealed block currently carries `hash`.
+    pub fn contains_reachable_hash(&self, hash: ChainHash) -> bool {
+        self.reachable_hash_counts.contains_key(&hash)
+    }
+
+    fn inc_reachable_hash(&mut self, hash: ChainHash) {
+        let count = self.reachable_hash_counts.entry(hash).or_insert(0);
+        *count += 1;
+    }
+
+    fn dec_reachable_hash(&mut self, hash: ChainHash) {
+        if let Some(count) = self.reachable_hash_counts.get_mut(&hash) {
+            if *count <= 1 {
+                self.reachable_hash_counts.remove(&hash);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     pub fn apply(
         &mut self,
         cmd: &Command,
         allow_oom_refusal: bool,
     ) -> Result<StepOutcome, SchedError> {
         self.apply_checked(cmd, allow_oom_refusal, |_| Ok(()))
+    }
+
+    /// Executes `cmd` through the unified transaction path and returns post-commit
+    /// sealed-block and eviction trace events. On `Err` or uncommitted OOM refusal,
+    /// trace vectors are empty (zero leaked events on rollback).
+    pub fn apply_with_trace(
+        &mut self,
+        cmd: &Command,
+        allow_oom_refusal: bool,
+    ) -> Result<(StepOutcome, Vec<SealedEvent>, Vec<EvictedBlock>), SchedError> {
+        let mut trace = CommitTrace::default();
+        let outcome = self.apply_internal(cmd, allow_oom_refusal, |_| Ok(()), Some(&mut trace))?;
+        if !outcome.committed {
+            return Ok((outcome, Vec::new(), Vec::new()));
+        }
+        Ok((outcome, trace.sealed_events, trace.evicted_blocks))
     }
 
     /// Executes `cmd` through the unified transaction path and invokes `post_check(self)`
@@ -369,12 +442,25 @@ impl Scheduler {
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
     {
+        self.apply_internal(cmd, allow_oom_refusal, post_check, None)
+    }
+
+    fn apply_internal<F>(
+        &mut self,
+        cmd: &Command,
+        allow_oom_refusal: bool,
+        post_check: F,
+        trace: Option<&mut CommitTrace>,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         match cmd {
             Command::Admit { seq_id, tokens } => {
-                self.apply_admit(seq_id, tokens, allow_oom_refusal, post_check)
+                self.apply_admit(seq_id, tokens, allow_oom_refusal, post_check, trace)
             }
             Command::Append { seq_id, tokens } => {
-                self.apply_append(seq_id, tokens, allow_oom_refusal, post_check)
+                self.apply_append(seq_id, tokens, allow_oom_refusal, post_check, trace)
             }
             Command::Fork {
                 src_seq_id,
@@ -398,6 +484,7 @@ impl Scheduler {
         tokens: &[TokenId],
         allow_oom_refusal: bool,
         post_check: F,
+        trace: Option<&mut CommitTrace>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -451,7 +538,7 @@ impl Scheduler {
             },
         );
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -503,6 +590,7 @@ impl Scheduler {
         tokens: &[TokenId],
         allow_oom_refusal: bool,
         post_check: F,
+        trace: Option<&mut CommitTrace>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -549,7 +637,7 @@ impl Scheduler {
             prev: Some(prev_handle),
         });
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -967,6 +1055,7 @@ impl Scheduler {
         tokens: &[TokenId],
         tick: u64,
         undo: &mut Vec<UndoAction>,
+        mut trace: Option<&mut CommitTrace>,
     ) -> Result<(), SchedError> {
         let bs = self.block_size as usize;
         let mut cursor: usize = 0;
@@ -1023,7 +1112,7 @@ impl Scheduler {
                         .ok_or_else(|| overflow_err("tokens_computed"))?;
                 } else {
                     // CoW split into a freshly allocated PartialTailBlock.
-                    let new_tid = self.alloc_physical_block(undo)?;
+                    let new_tid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
                     let mut combined = match &self.slots[tid as usize] {
                         Slot::Partial(p) => {
                             let mut v = Vec::with_capacity(existing + tokens.len());
@@ -1168,15 +1257,34 @@ impl Scheduler {
                         .seal_dedup_merges
                         .checked_add(1)
                         .ok_or_else(|| overflow_err("seal_dedup_merges"))?;
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.sealed_events.push(SealedEvent {
+                            kind: SealedEventKind::SealDedupMerge,
+                            chain_hash: target_hash,
+                            parent_hash,
+                            tokens: full_toks,
+                            depth,
+                        });
+                    }
                 } else if cow_refs == 1 {
                     // In-place promotion (0 allocations).
                     let old_alloc_seq = match &self.slots[tid as usize] {
                         Slot::Partial(p) => p.alloc_seq,
                         _ => unreachable!(),
                     };
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.sealed_events.push(SealedEvent {
+                            kind: SealedEventKind::InPlacePromoted,
+                            chain_hash: target_hash,
+                            parent_hash,
+                            tokens: full_toks.clone(),
+                            depth,
+                        });
+                    }
                     let new_sealed = SealedBlock {
                         block_id: tid,
                         parent_id: cur_tip,
+                        parent_hash,
                         chain_hash: target_hash,
                         tokens: full_toks,
                         depth,
@@ -1209,10 +1317,20 @@ impl Scheduler {
                         .ok_or_else(|| overflow_err("block_misses"))?;
                 } else {
                     // CoW seal (cow_refs > 1): allocate new physical block for sealed page.
-                    let new_bid = self.alloc_physical_block(undo)?;
+                    let new_bid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.sealed_events.push(SealedEvent {
+                            kind: SealedEventKind::MissAllocated,
+                            chain_hash: target_hash,
+                            parent_hash,
+                            tokens: full_toks.clone(),
+                            depth,
+                        });
+                    }
                     let new_sealed = SealedBlock {
                         block_id: new_bid,
                         parent_id: cur_tip,
+                        parent_hash,
                         chain_hash: target_hash,
                         tokens: full_toks,
                         depth,
@@ -1307,12 +1425,31 @@ impl Scheduler {
                     .tokens_hit
                     .checked_add(bs as u64)
                     .ok_or_else(|| overflow_err("tokens_hit"))?;
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.sealed_events.push(SealedEvent {
+                        kind: SealedEventKind::PrefixHit,
+                        chain_hash: target_hash,
+                        parent_hash,
+                        tokens: chunk.to_vec(),
+                        depth,
+                    });
+                }
             } else {
                 // Prefix miss: allocate and seal new trie block.
-                let new_bid = self.alloc_physical_block(undo)?;
+                let new_bid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.sealed_events.push(SealedEvent {
+                        kind: SealedEventKind::MissAllocated,
+                        chain_hash: target_hash,
+                        parent_hash,
+                        tokens: chunk.to_vec(),
+                        depth,
+                    });
+                }
                 let new_sealed = SealedBlock {
                     block_id: new_bid,
                     parent_id: cur_tip,
+                    parent_hash,
                     chain_hash: target_hash,
                     tokens: chunk.to_vec(),
                     depth,
@@ -1367,7 +1504,7 @@ impl Scheduler {
         if cursor < tokens.len() {
             let rem = &tokens[cursor..];
             let cur_tip = self.seqs.get(seq_id).and_then(|s| s.tip);
-            let new_tid = self.alloc_physical_block(undo)?;
+            let new_tid = self.alloc_physical_block(undo, trace)?;
             let prev_slot = std::mem::replace(
                 &mut self.slots[new_tid as usize],
                 Slot::Partial(PartialTailBlock {
@@ -1482,6 +1619,8 @@ impl Scheduler {
         child_hash: ChainHash,
         undo: &mut Vec<UndoAction>,
     ) -> Result<(), SchedError> {
+        self.inc_reachable_hash(child_hash);
+        undo.push(UndoAction::DecReachableHash(child_hash));
         match parent {
             None => {
                 self.root_children.insert((child_hash, child_id));
@@ -1787,7 +1926,11 @@ impl Scheduler {
         }
     }
 
-    fn alloc_physical_block(&mut self, undo: &mut Vec<UndoAction>) -> Result<BlockId, SchedError> {
+    fn alloc_physical_block(
+        &mut self,
+        undo: &mut Vec<UndoAction>,
+        trace: Option<&mut CommitTrace>,
+    ) -> Result<BlockId, SchedError> {
         if let Some(&bid) = self.free_blocks.iter().next() {
             let next_alloc = self
                 .alloc_seq
@@ -1892,6 +2035,8 @@ impl Scheduler {
 
         // Detach victim from parent / root_children if reachable.
         if !v_orphaned {
+            self.dec_reachable_hash(v_hash);
+            undo.push(UndoAction::IncReachableHash(v_hash));
             match v_parent {
                 None => {
                     if self.root_children.remove(&(v_hash, v)) {
@@ -1931,25 +2076,28 @@ impl Scheduler {
             let mut stack = v_children;
             let mut detached_count: u64 = 0;
             while let Some(d) = stack.pop() {
-                let (d_clk, d_depth, was_leaf_cand, prev_parent_id, prev_children) = match &mut self
-                    .slots[d as usize]
-                {
-                    Slot::Sealed(dblk) => {
-                        for &ch in &dblk.children {
-                            stack.push(ch);
+                let (d_clk, d_depth, d_hash, was_leaf_cand, prev_parent_id, prev_children) =
+                    match &mut self.slots[d as usize] {
+                        Slot::Sealed(dblk) => {
+                            for &ch in &dblk.children {
+                                stack.push(ch);
+                            }
+                            let wlc =
+                                !dblk.orphaned && !dblk.is_pinned() && dblk.children.is_empty();
+                            let pp = dblk.parent_id;
+                            let pc: Vec<(ChainHash, BlockId)> =
+                                dblk.children_by_hash.iter().copied().collect();
+                            let dh = dblk.chain_hash;
+                            dblk.parent_id = None;
+                            dblk.children.clear();
+                            dblk.children_by_hash.clear();
+                            dblk.orphaned = true;
+                            (dblk.lru_clock, dblk.depth, dh, wlc, pp, pc)
                         }
-                        let wlc = !dblk.orphaned && !dblk.is_pinned() && dblk.children.is_empty();
-                        let pp = dblk.parent_id;
-                        let pc: Vec<(ChainHash, BlockId)> =
-                            dblk.children_by_hash.iter().copied().collect();
-                        dblk.parent_id = None;
-                        dblk.children.clear();
-                        dblk.children_by_hash.clear();
-                        dblk.orphaned = true;
-                        (dblk.lru_clock, dblk.depth, wlc, pp, pc)
-                    }
-                    _ => continue,
-                };
+                        _ => continue,
+                    };
+                self.dec_reachable_hash(d_hash);
+                undo.push(UndoAction::IncReachableHash(d_hash));
                 if was_leaf_cand && self.prefix_candidates.remove(&(d_clk, Reverse(d_depth), d)) {
                     undo.push(UndoAction::InsertPrefixCandidate(
                         d_clk,
@@ -1976,6 +2124,20 @@ impl Scheduler {
                 .blocks_orphaned
                 .checked_add(detached_count)
                 .ok_or_else(|| overflow_err("blocks_orphaned"))?;
+        }
+
+        // Record evicted block for post-commit trace before moving slot into UndoAction.
+        if let Some(tr) = trace {
+            if let Slot::Sealed(b) = &self.slots[v as usize] {
+                tr.evicted_blocks.push(EvictedBlock {
+                    chain_hash: b.chain_hash,
+                    parent_hash: b.parent_hash,
+                    tokens: b.tokens.clone(),
+                    depth: b.depth,
+                    lru_clock: b.lru_clock,
+                    orphaned: b.orphaned,
+                });
+            }
         }
 
         // Replace victim slot with Free (preserving victim's original children inside UndoAction).
@@ -2110,6 +2272,12 @@ impl Scheduler {
                         }
                     }
                 }
+                UndoAction::IncReachableHash(h) => {
+                    self.inc_reachable_hash(h);
+                }
+                UndoAction::DecReachableHash(h) => {
+                    self.dec_reachable_hash(h);
+                }
             }
         }
         self.stats = saved_stats;
@@ -2210,6 +2378,7 @@ impl Scheduler {
         let mut expected_flat = BTreeSet::new();
         let mut expected_prefix = BTreeSet::new();
         let mut expected_root = BTreeSet::new();
+        let mut expected_reachable_hashes: BTreeMap<ChainHash, u32> = BTreeMap::new();
         let mut reachable_sealed: Vec<(u32, BlockId)> = Vec::new();
 
         for (i, slot) in self.slots.iter().enumerate() {
@@ -2228,6 +2397,11 @@ impl Scheduler {
                     if b.depth < 1 {
                         return Err(InvariantError::new("I3: Sealed.depth < 1"));
                     }
+                    if b.chain_hash != chain_hash(&b.parent_hash, self.block_size, &b.tokens) {
+                        return Err(InvariantError::new(
+                            "I5: Sealed.chain_hash != chain_hash(parent_hash, tokens)",
+                        ));
+                    }
                     if b.orphaned {
                         live_sealed_orphaned += 1;
                         if b.parent_id.is_some()
@@ -2242,6 +2416,7 @@ impl Scheduler {
                         }
                     } else {
                         live_sealed_reachable += 1;
+                        *expected_reachable_hashes.entry(b.chain_hash).or_insert(0) += 1;
                         reachable_sealed.push((b.depth, bid));
                         if b.parent_id.is_none() {
                             if b.depth != 1 {
@@ -2450,6 +2625,11 @@ impl Scheduler {
         if expected_root != self.root_children {
             return Err(InvariantError::new("I3: root_children index mismatch"));
         }
+        if expected_reachable_hashes != self.reachable_hash_counts {
+            return Err(InvariantError::new(
+                "I3: reachable_hash_counts index mismatch",
+            ));
+        }
         {
             let mut seen_root_toks: BTreeSet<&[TokenId]> = BTreeSet::new();
             for &(_, cid) in &self.root_children {
@@ -2474,6 +2654,9 @@ impl Scheduler {
                     _ => return Err(InvariantError::new("I3: broken ancestor chain")),
                 },
             };
+            if b.parent_hash != parent_hash {
+                return Err(InvariantError::new("I5: Sealed.parent_hash mismatch"));
+            }
             let expected_hash = chain_hash(&parent_hash, self.block_size, &b.tokens);
             if b.chain_hash != expected_hash {
                 return Err(InvariantError::new("I5: chain_hash integrity failure"));

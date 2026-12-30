@@ -44,6 +44,7 @@ pub enum ErrorCode {
     ErrLimitQueueFull,
     ErrQuotaExceeded,
     ErrLimitSimTicks,
+    ErrInvalidTierConfig,
     ErrInvariantViolation,
     ErrOracleMismatch,
 }
@@ -93,6 +94,7 @@ impl ErrorCode {
             Self::ErrLimitQueueFull => "ERR_LIMIT_QUEUE_FULL",
             Self::ErrQuotaExceeded => "ERR_QUOTA_EXCEEDED",
             Self::ErrLimitSimTicks => "ERR_LIMIT_SIM_TICKS",
+            Self::ErrInvalidTierConfig => "ERR_INVALID_TIER_CONFIG",
             Self::ErrInvariantViolation => "ERR_INVARIANT_VIOLATION",
             Self::ErrOracleMismatch => "ERR_ORACLE_MISMATCH",
         }
@@ -115,7 +117,8 @@ impl ErrorCode {
             | Self::ErrLimitCapacity
             | Self::ErrLimitBlockSize
             | Self::ErrParseInvalidPolicy
-            | Self::ErrInvalidTenantConfig => 5,
+            | Self::ErrInvalidTenantConfig
+            | Self::ErrInvalidTierConfig => 5,
             Self::ErrLimitCommands
             | Self::ErrParseUnknownCmd
             | Self::ErrParseArity
