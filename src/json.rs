@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use crate::bench::{BenchReport, BenchSemantic};
 use crate::disagg::DisaggStats;
 use crate::error::StructuredError;
 use crate::grammar::ParsedTrace;
@@ -674,5 +675,95 @@ pub fn write_compare_jsonl_output<W: Write>(
         }
     }
     w.write_all(b"}\n")?;
+    w.flush()
+}
+
+pub fn write_bench_output<W: Write>(w: &mut W, report: &BenchReport) -> io::Result<()> {
+    w.write_all(b"{\"schema\":")?;
+    write_json_str(w, SCHEMA_VERSION_V2)?;
+    write!(
+        w,
+        ",\"command\":\"bench\",\"status\":\"ok\",\"iterations\":{},\"error\":null,\"suites\":[",
+        report.iterations
+    )?;
+    for (idx, suite) in report.suites.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b",")?;
+        }
+        w.write_all(b"{\"name\":")?;
+        write_json_str(w, suite.name.as_str())?;
+        w.write_all(b",\"semantic\":")?;
+        match &suite.semantic {
+            BenchSemantic::Radix {
+                hit_rate_bps,
+                block_hits,
+                evictions,
+                prefix_breaks,
+                baseline_hit_rate_bps,
+                baseline_block_hits,
+                baseline_prefix_breaks,
+                baseline_blocks_orphaned,
+            } => {
+                write!(
+                    w,
+                    "{{\"hit_rate_bps\":{hit_rate_bps},\"block_hits\":{block_hits},\"evictions\":{evictions},\"prefix_breaks\":{prefix_breaks},\"baseline_hit_rate_bps\":{baseline_hit_rate_bps},\"baseline_block_hits\":{baseline_block_hits},\"baseline_prefix_breaks\":{baseline_prefix_breaks},\"baseline_blocks_orphaned\":{baseline_blocks_orphaned}}}"
+                )?;
+            }
+            BenchSemantic::Tenant {
+                fairness_index_bps,
+                max_wait_ticks,
+                requests_served,
+                guarded_serves,
+                hit_rate_bps,
+                block_hits,
+                evictions,
+                prefix_breaks,
+                baseline_max_wait_ticks,
+            } => {
+                write!(
+                    w,
+                    "{{\"fairness_index_bps\":{fairness_index_bps},\"max_wait_ticks\":{max_wait_ticks},\"requests_served\":{requests_served},\"guarded_serves\":{guarded_serves},\"hit_rate_bps\":{hit_rate_bps},\"block_hits\":{block_hits},\"evictions\":{evictions},\"prefix_breaks\":{prefix_breaks},\"baseline_max_wait_ticks\":{baseline_max_wait_ticks}}}"
+                )?;
+            }
+            BenchSemantic::Tiered {
+                hbm_hits,
+                dram_promotions,
+                nvme_promotions,
+                cold_recomputes,
+                simulated_total_us,
+                no_offload_baseline_us,
+                latency_saved_us,
+            } => {
+                write!(
+                    w,
+                    "{{\"hbm_hits\":{hbm_hits},\"dram_promotions\":{dram_promotions},\"nvme_promotions\":{nvme_promotions},\"cold_recomputes\":{cold_recomputes},\"simulated_total_us\":{simulated_total_us},\"no_offload_baseline_us\":{no_offload_baseline_us},\"latency_saved_us\":{latency_saved_us}}}"
+                )?;
+            }
+            BenchSemantic::Disagg {
+                prefill_hit_rate_bps,
+                prefill_block_hits,
+                p50_ttft_ticks,
+                p95_ttft_ticks,
+                p99_tpot_ticks,
+                baseline_prefill_hit_rate_bps,
+                baseline_prefill_block_hits,
+                baseline_p95_ttft_ticks,
+            } => {
+                write!(
+                    w,
+                    "{{\"prefill_hit_rate_bps\":{prefill_hit_rate_bps},\"prefill_block_hits\":{prefill_block_hits},\"p50_ttft_ticks\":{p50_ttft_ticks},\"p95_ttft_ticks\":{p95_ttft_ticks},\"p99_tpot_ticks\":{p99_tpot_ticks},\"baseline_prefill_hit_rate_bps\":{baseline_prefill_hit_rate_bps},\"baseline_prefill_block_hits\":{baseline_prefill_block_hits},\"baseline_p95_ttft_ticks\":{baseline_p95_ttft_ticks}}}"
+                )?;
+            }
+        }
+        write!(
+            w,
+            ",\"timing\":{{\"total_ops\":{},\"elapsed_us\":{},\"ops_per_sec\":{},\"tokens_per_sec\":{}}}}}",
+            suite.timing.total_ops,
+            suite.timing.elapsed_us,
+            suite.timing.ops_per_sec,
+            suite.timing.tokens_per_sec
+        )?;
+    }
+    w.write_all(b"]}\n")?;
     w.flush()
 }

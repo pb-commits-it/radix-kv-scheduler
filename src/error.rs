@@ -7,6 +7,8 @@ pub enum ErrorCode {
     ErrCliDuplicateFlag,
     ErrCliInvalidPolicy,
     ErrCliInvalidRouting,
+    ErrCliInvalidBenchSuite,
+    ErrCliInvalidIterations,
     ErrIoOpen,
     ErrIoNotRegularFile,
     ErrLimitTraceBytes,
@@ -68,6 +70,8 @@ impl ErrorCode {
             Self::ErrCliDuplicateFlag => "ERR_CLI_DUPLICATE_FLAG",
             Self::ErrCliInvalidPolicy => "ERR_CLI_INVALID_POLICY",
             Self::ErrCliInvalidRouting => "ERR_CLI_INVALID_ROUTING",
+            Self::ErrCliInvalidBenchSuite => "ERR_CLI_INVALID_BENCH_SUITE",
+            Self::ErrCliInvalidIterations => "ERR_CLI_INVALID_ITERATIONS",
             Self::ErrIoOpen => "ERR_IO_OPEN",
             Self::ErrIoNotRegularFile => "ERR_IO_NOT_REGULAR_FILE",
             Self::ErrLimitTraceBytes => "ERR_LIMIT_TRACE_BYTES",
@@ -128,7 +132,9 @@ impl ErrorCode {
             | Self::ErrCliUnknownFlag
             | Self::ErrCliDuplicateFlag
             | Self::ErrCliInvalidPolicy
-            | Self::ErrCliInvalidRouting => 1,
+            | Self::ErrCliInvalidRouting
+            | Self::ErrCliInvalidBenchSuite
+            | Self::ErrCliInvalidIterations => 1,
             Self::ErrIoOpen
             | Self::ErrIoNotRegularFile
             | Self::ErrLimitTraceBytes

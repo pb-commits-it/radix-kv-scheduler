@@ -11,6 +11,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn collect_files_with_ext(dir: &Path, exts: &[&str], out: &mut BTreeSet<PathBuf>) {
+    if !dir.exists() {
+        return;
+    }
     let entries = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()));
     for entry in entries {
@@ -23,6 +26,8 @@ fn collect_files_with_ext(dir: &Path, exts: &[&str], out: &mut BTreeSet<PathBuf>
                     out.insert(path);
                 }
             }
+        } else if path.is_dir() {
+            collect_files_with_ext(&path, exts, out);
         }
     }
 }
@@ -37,6 +42,81 @@ fn no_github_workflows_directory() {
 }
 
 #[test]
+fn strict_tree_top_level_allowlist_when_enabled() {
+    if std::env::var("RKV_STRICT_TREE").as_deref() != Ok("1") {
+        return;
+    }
+
+    let root = repo_root();
+    let docs_dir = root.join("docs");
+    if docs_dir.exists() {
+        for entry in fs::read_dir(&docs_dir).expect("read docs/") {
+            let entry = entry.expect("docs entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert_eq!(
+                name_str, "assets",
+                "unexpected entry under docs/: {name_str:?} (only docs/assets is allowed)"
+            );
+        }
+    }
+
+    let allowed: BTreeSet<&str> = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "LICENSE",
+        "README.md",
+        "src",
+        "tests",
+        "scripts",
+        "docs",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut unexpected = Vec::new();
+    for entry in fs::read_dir(&root).expect("read repo root") {
+        let entry = entry.expect("root entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip `.git` (whether directory or worktree file).
+        if name_str == ".git" {
+            continue;
+        }
+        if !allowed.contains(name_str.as_ref()) {
+            unexpected.push(name_str.into_owned());
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected top-level entries under RKV_STRICT_TREE=1: {unexpected:?}"
+    );
+}
+
+#[test]
+fn crate_roots_forbid_unsafe_code() {
+    let root = repo_root();
+    let mut roots = vec![root.join("src/lib.rs"), root.join("src/main.rs")];
+    let mut test_files = BTreeSet::new();
+    collect_files_with_ext(&root.join("tests"), &["rs"], &mut test_files);
+    roots.extend(test_files);
+
+    let mut missing = Vec::new();
+    for path in &roots {
+        let rel = path.strip_prefix(&root).unwrap_or(path);
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", rel.display()));
+        if !content.contains("#![forbid(unsafe_code)]") {
+            missing.push(rel.display().to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "crate roots missing #![forbid(unsafe_code)]: {missing:?}"
+    );
+}
+
+#[test]
 fn no_internal_plan_or_review_breadcrumbs() {
     let root = repo_root();
 
@@ -45,9 +125,11 @@ fn no_internal_plan_or_review_breadcrumbs() {
     files.insert(root.join("Cargo.toml"));
     collect_files_with_ext(&root.join("src"), &["rs"], &mut files);
     collect_files_with_ext(&root.join("tests"), &["rs", "json"], &mut files);
+    collect_files_with_ext(&root.join("scripts"), &["sh"], &mut files);
+    collect_files_with_ext(&root.join("docs"), &["svg"], &mut files);
     assert!(
-        files.len() >= 14,
-        "expected source and test files to be scanned, found {}",
+        files.len() >= 18,
+        "expected source, test, script, and asset files to be scanned, found {}",
         files.len()
     );
 
@@ -125,6 +207,60 @@ fn readme_documents_rkv1_ebnf_and_accurate_arithmetic_claim() {
 }
 
 #[test]
+fn svg_assets_are_self_contained_and_safe() {
+    let root = repo_root();
+    let assets_dir = root.join("docs/assets");
+    let mut svgs = BTreeSet::new();
+    collect_files_with_ext(&assets_dir, &["svg"], &mut svgs);
+    let names: Vec<String> = svgs
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "architecture.svg".to_string(),
+            "policy-comparison.svg".to_string()
+        ],
+        "expected exactly architecture.svg and policy-comparison.svg"
+    );
+
+    for path in &svgs {
+        let raw = fs::read_to_string(path).expect("read svg");
+        assert!(
+            raw.contains(r#"xmlns="http://www.w3.org/2000/svg""#),
+            "{}: missing standard W3C SVG namespace",
+            path.display()
+        );
+        assert!(
+            raw.contains("viewBox="),
+            "{}: missing viewBox attribute",
+            path.display()
+        );
+        let stripped = raw.replace(r#"xmlns="http://www.w3.org/2000/svg""#, "");
+        let lower = stripped.to_ascii_lowercase();
+        for bad in [
+            "<script",
+            "<foreignobject",
+            "http://",
+            "https://",
+            "javascript:",
+            "data:",
+            "file://",
+            "onload=",
+            "onclick=",
+            "onerror=",
+        ] {
+            assert!(
+                !lower.contains(bad),
+                "{}: contains forbidden SVG token {bad:?}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn mit_license_and_zero_dependency_manifest_consistent() {
     let root = repo_root();
     let mut issues = Vec::new();
@@ -164,6 +300,12 @@ fn mit_license_and_zero_dependency_manifest_consistent() {
         .any(|line| line.trim() == "publish = false")
     {
         issues.push("Cargo.toml must keep `publish = false`".to_string());
+    }
+    if !manifest
+        .lines()
+        .any(|line| line.trim() == r#"rust-version = "1.89.0""#)
+    {
+        issues.push("Cargo.toml must declare `rust-version = \"1.89.0\"`".to_string());
     }
 
     let lockfile = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");

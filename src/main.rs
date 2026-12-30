@@ -6,14 +6,15 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use radix_kv_scheduler::json::{
-    escape_stderr_text, write_compare_jsonl_output, write_compare_output, write_replay_output,
-    write_run_output, write_stage1_to_6_error, write_v2_error, write_validate_ok, CompareDeltas,
-    CompareOutput, PolicyRunOutput,
+    escape_stderr_text, write_bench_output, write_compare_jsonl_output, write_compare_output,
+    write_replay_output, write_run_output, write_stage1_to_6_error, write_v2_error,
+    write_validate_ok, CompareDeltas, CompareOutput, PolicyRunOutput,
 };
 use radix_kv_scheduler::{
     check_oracle_bounds, compare_jsonl, parse_jsonl_trace, parse_trace, read_bounded_reader,
-    replay_jsonl, ErrorCode, FlatOracle, ParsedTrace, Policy, ReplayOptions, RoutingOverride,
-    Scheduler, StructuredError, MAX_TRACE_BYTES,
+    replay_jsonl, run_bench, BenchSuiteSelection, ErrorCode, FlatOracle, ParsedTrace, Policy,
+    ReplayOptions, RoutingOverride, Scheduler, StructuredError, DEFAULT_BENCH_ITERATIONS,
+    MAX_BENCH_ITERATIONS, MAX_TRACE_BYTES,
 };
 
 #[cfg(all(
@@ -57,6 +58,10 @@ enum Subcommand {
         trace: String,
         allow_oom_refusal: bool,
     },
+    Bench {
+        suite: BenchSuiteSelection,
+        iterations: u32,
+    },
 }
 
 fn parse_cli_args(
@@ -88,14 +93,14 @@ fn parse_cli_args(
                 ErrorCode::ErrCliUsage,
                 None,
                 None,
-                "missing subcommand; expected: run | compare | validate | replay | compare-jsonl",
+                "missing subcommand; expected: run | compare | validate | replay | compare-jsonl | bench",
             ),
         ));
     };
 
     if !matches!(
         sub,
-        "run" | "compare" | "validate" | "replay" | "compare-jsonl"
+        "run" | "compare" | "validate" | "replay" | "compare-jsonl" | "bench"
     ) {
         return Err((
             false,
@@ -104,16 +109,18 @@ fn parse_cli_args(
                 None,
                 None,
                 format!(
-                    "unknown subcommand {sub:?}; expected: run | compare | validate | replay | compare-jsonl"
+                    "unknown subcommand {sub:?}; expected: run | compare | validate | replay | compare-jsonl | bench"
                 ),
             ),
         ));
     }
 
-    let is_v2 = matches!(sub, "replay" | "compare-jsonl");
+    let is_v2 = matches!(sub, "replay" | "compare-jsonl" | "bench");
     let mut trace: Option<String> = None;
     let mut policy_override: Option<Policy> = None;
     let mut routing_override: Option<RoutingOverride> = None;
+    let mut bench_suite: Option<BenchSuiteSelection> = None;
+    let mut bench_iterations: Option<u32> = None;
     let mut allow_oom_refusal = false;
     let mut verify_oracle = false;
     let mut seen_allow_oom = false;
@@ -124,6 +131,17 @@ fn parse_cli_args(
         let arg = args[i].as_str();
         match arg {
             "--trace" => {
+                if sub == "bench" {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            "--trace is not valid for subcommand bench",
+                        ),
+                    ));
+                }
                 if trace.is_some() {
                     return Err((
                         is_v2,
@@ -252,15 +270,119 @@ fn parse_cli_args(
                 };
                 routing_override = Some(ro);
             }
-            "--allow-oom-refusal" => {
-                if sub == "validate" {
+            "--suite" => {
+                if sub != "bench" {
                     return Err((
                         is_v2,
                         StructuredError::new(
                             ErrorCode::ErrCliUnknownFlag,
                             None,
                             None,
-                            "--allow-oom-refusal is not valid for validate",
+                            format!("--suite is not valid for subcommand {sub}"),
+                        ),
+                    ));
+                }
+                if bench_suite.is_some() {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --suite flag",
+                        ),
+                    ));
+                }
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUsage,
+                            None,
+                            None,
+                            "--suite requires all, radix, tenant, tiered, or disagg",
+                        ),
+                    ));
+                };
+                let Some(sel) = BenchSuiteSelection::parse_cli(val.as_str()) else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliInvalidBenchSuite,
+                            None,
+                            None,
+                            format!(
+                                "invalid --suite {val:?}; expected all, radix, tenant, tiered, or disagg"
+                            ),
+                        ),
+                    ));
+                };
+                bench_suite = Some(sel);
+            }
+            "--iterations" => {
+                if sub != "bench" {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            format!("--iterations is not valid for subcommand {sub}"),
+                        ),
+                    ));
+                }
+                if bench_iterations.is_some() {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliDuplicateFlag,
+                            None,
+                            None,
+                            "duplicate --iterations flag",
+                        ),
+                    ));
+                }
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUsage,
+                            None,
+                            None,
+                            "--iterations requires an integer in 1..=100",
+                        ),
+                    ));
+                };
+                let parsed_it = val
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| (1..=MAX_BENCH_ITERATIONS).contains(&n));
+                let Some(n) = parsed_it else {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliInvalidIterations,
+                            None,
+                            None,
+                            format!(
+                                "invalid --iterations {val:?}; expected integer in 1..={MAX_BENCH_ITERATIONS}"
+                            ),
+                        ),
+                    ));
+                };
+                bench_iterations = Some(n);
+            }
+            "--allow-oom-refusal" => {
+                if matches!(sub, "validate" | "bench") {
+                    return Err((
+                        is_v2,
+                        StructuredError::new(
+                            ErrorCode::ErrCliUnknownFlag,
+                            None,
+                            None,
+                            format!("--allow-oom-refusal is not valid for {sub}"),
                         ),
                     ));
                 }
@@ -353,6 +475,10 @@ fn parse_cli_args(
         "compare-jsonl" => Subcommand::CompareJsonl {
             trace,
             allow_oom_refusal,
+        },
+        "bench" => Subcommand::Bench {
+            suite: bench_suite.unwrap_or(BenchSuiteSelection::All),
+            iterations: bench_iterations.unwrap_or(DEFAULT_BENCH_ITERATIONS),
         },
         _ => unreachable!(),
     })
@@ -652,6 +778,17 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
             let _ = write_compare_jsonl_output(&mut out, &cmp);
             return exit;
         }
+        Subcommand::Bench { suite, iterations } => match run_bench(suite, iterations) {
+            Ok(report) => {
+                let _ = write_bench_output(&mut out, &report);
+                return 0;
+            }
+            Err(se) => {
+                let err = StructuredError::new(se.code, None, None, se.message);
+                let _ = write_v2_error(&mut out, &err);
+                return err.code.exit_code();
+            }
+        },
         _ => {}
     }
 
@@ -667,7 +804,9 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
             ..
         } => (trace.as_str(), *verify_oracle),
         Subcommand::Validate { trace } => (trace.as_str(), false),
-        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } => unreachable!(),
+        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } | Subcommand::Bench { .. } => {
+            unreachable!()
+        }
     };
 
     let bytes = match read_trace_input(trace_path) {
@@ -738,7 +877,9 @@ fn run_app(raw_args: impl IntoIterator<Item = OsString>) -> u8 {
             );
             exit
         }
-        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } => unreachable!(),
+        Subcommand::Replay { .. } | Subcommand::CompareJsonl { .. } | Subcommand::Bench { .. } => {
+            unreachable!()
+        }
     }
 }
 

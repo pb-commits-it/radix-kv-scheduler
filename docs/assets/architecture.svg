@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-label="radix-kv-scheduler v0.2.0 layered architecture">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .panel { fill: #1e293b; stroke: #334155; stroke-width: 1.5; rx: 10; }
+      .cli { fill: #172554; stroke: #3b82f6; stroke-width: 1.5; rx: 10; }
+      .core { fill: #064e3b; stroke: #10b981; stroke-width: 1.8; rx: 10; }
+      .eng { fill: #1e1b4b; stroke: #818cf8; stroke-width: 1.5; rx: 10; }
+      .verify { fill: #3b0764; stroke: #c084fc; stroke-width: 1.5; rx: 10; }
+      .title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 20px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 12.5px; fill: #94a3b8; }
+      .hdr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px; font-weight: 700; fill: #e2e8f0; }
+      .body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; fill: #cbd5e1; }
+      .muted { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #94a3b8; }
+      .badge { fill: #0f172a; stroke: #475569; stroke-width: 1; rx: 6; }
+      .edge { stroke: #64748b; stroke-width: 1.6; fill: none; }
+      .edge-hi { stroke: #38bdf8; stroke-width: 1.8; fill: none; }
+      .edge-core { stroke: #34d399; stroke-width: 1.8; fill: none; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-hi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-core" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="540"/>
+
+  <!-- Header -->
+  <text class="title" x="32" y="42">radix-kv-scheduler v0.2.0 — Deterministic Zero-Dependency Architecture</text>
+  <text class="sub" x="32" y="64">#![forbid(unsafe_code)]  |  std-only (0 external crates)  |  BTreeMap/BTreeSet  |  Checked Integer Arithmetic  |  MSRV Rust 1.89.0</text>
+
+  <!-- Layer 1: CLI Entrypoint -->
+  <rect class="cli" x="32" y="84" width="896" height="72"/>
+  <text class="hdr" x="50" y="108">CLI Entrypoint (src/main.rs, src/json.rs) — Bounded O_NONBLOCK Regular-File &amp; Stdin Reader</text>
+  <rect class="badge" x="50" y="118" width="380" height="26"/>
+  <text class="body" x="62" y="135">rkv-sim/v1 (byte-frozen): run | compare | validate</text>
+  <rect class="badge" x="448" y="118" width="462" height="26"/>
+  <text class="body" x="460" y="135">rkv-sim/v2: replay | compare-jsonl | bench (integer-only JSON)</text>
+
+  <!-- Layer 2: Parsers & Workload Generators -->
+  <rect class="panel" x="32" y="182" width="280" height="78"/>
+  <text class="hdr" x="48" y="206">RKV1 Parser (src/grammar.rs)</text>
+  <text class="body" x="48" y="226">Strict ASCII ws, Stages 2-6 caps</text>
+  <text class="muted" x="48" y="244">Static --verify-oracle bounds gate</text>
+
+  <rect class="panel" x="340" y="182" width="310" height="78"/>
+  <text class="hdr" x="356" y="206">JSONL Engine (src/jsonl.rs)</text>
+  <text class="body" x="356" y="226">RFC-8259 int-only rkv-workload/v1</text>
+  <text class="muted" x="356" y="244">Depth&lt;=16, unescaped dedup, anti-DoS caps</text>
+
+  <rect class="panel" x="678" y="182" width="250" height="78"/>
+  <text class="hdr" x="694" y="206">Bench &amp; Generators</text>
+  <text class="body" x="694" y="226">src/bench.rs + src/workload.rs</text>
+  <text class="muted" x="694" y="244">SplitMix64 semantic vs timing split</text>
+
+  <!-- Arrows Layer 1 -> Layer 2 -->
+  <line class="edge-hi" x1="172" y1="156" x2="172" y2="180" marker-end="url(#arrow-hi)"/>
+  <line class="edge-hi" x1="495" y1="156" x2="495" y2="180" marker-end="url(#arrow-hi)"/>
+  <line class="edge-hi" x1="803" y1="156" x2="803" y2="180" marker-end="url(#arrow-hi)"/>
+
+  <!-- Layer 3: Three v0.2 Composition Engines -->
+  <rect class="eng" x="32" y="288" width="286" height="106"/>
+  <text class="hdr" x="48" y="312">Multi-Tenant (src/tenant.rs)</text>
+  <text class="body" x="48" y="332">- Isolated {tenant}/{id} namespace</text>
+  <text class="body" x="48" y="349">- Dual hard + proportional soft quota</text>
+  <text class="body" x="48" y="366">- LRS guarded aging + weighted DRR</text>
+  <text class="muted" x="48" y="383">- OOM reservation &amp; Release bypass</text>
+
+  <rect class="eng" x="338" y="288" width="286" height="106"/>
+  <text class="hdr" x="354" y="312">Tiered Offload (src/tiered.rs)</text>
+  <text class="body" x="354" y="332">- HBM -&gt; DRAM -&gt; NVMe hierarchy</text>
+  <text class="body" x="354" y="349">- Exclusive &amp; Inclusive warm copies</text>
+  <text class="body" x="354" y="366">- Demote / Selective / WriteThrough</text>
+  <text class="muted" x="354" y="383">- Idempotent upsert &amp; 3-tier balance</text>
+
+  <rect class="eng" x="644" y="288" width="284" height="106"/>
+  <text class="hdr" x="660" y="312">Disagg P/D (src/disagg.rs)</text>
+  <text class="body" x="660" y="332">- P Prefill + D Decode worker pools</text>
+  <text class="body" x="660" y="349">- Skew-capped PrefixAffinity router</text>
+  <text class="body" x="660" y="366">- Delta KV transfer &amp; re-selection</text>
+  <text class="muted" x="660" y="383">- Static-importance preemption + O(1) FF</text>
+
+  <!-- Arrows Layer 2 -> Layer 3 -->
+  <path class="edge" d="M 450 260 L 450 274 L 175 274 L 175 286" marker-end="url(#arrow)"/>
+  <line class="edge" x1="481" y1="260" x2="481" y2="286" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 520 260 L 520 274 L 786 274 L 786 286" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 803 260 L 803 286" marker-end="url(#arrow)"/>
+
+  <!-- Layer 4: Core Scheduler + Oracle & SHA-256 -->
+  <rect class="core" x="32" y="424" width="600" height="86"/>
+  <text class="hdr" x="50" y="449">Core CoW Radix KV Scheduler (src/scheduler.rs, src/model.rs, src/sha256.rs)</text>
+  <text class="body" x="50" y="470">O(1) FORK &amp; PIN leases  |  PrefixLru &amp; FlatLru  |  Iterative I1-I6 checks  |  FIPS 180-4 SHA-256 chain</text>
+  <text class="muted" x="50" y="492">Unified Hooks: apply_checked (LIFO UndoLog rollback)  |  apply_with_trace  |  probe_prefix_hit_blocks</text>
+
+  <rect class="verify" x="652" y="424" width="276" height="86"/>
+  <text class="hdr" x="668" y="449">Verification &amp; Oracle</text>
+  <text class="body" x="668" y="470">FlatOracle (src/oracle.rs)</text>
+  <text class="muted" x="668" y="492">D1-D7 mutants | P1-P7 | verify.sh</text>
+
+  <!-- Arrows Layer 3 -> Layer 4 -->
+  <line class="edge-core" x1="175" y1="394" x2="175" y2="422" marker-end="url(#arrow-core)"/>
+  <line class="edge-core" x1="481" y1="394" x2="481" y2="422" marker-end="url(#arrow-core)"/>
+  <path class="edge-core" d="M 730 394 L 730 409 L 580 409 L 580 422" marker-end="url(#arrow-core)"/>
+  <path class="edge" d="M 632 467 L 650 467" marker-end="url(#arrow)"/>
+</svg>

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod disagg;
 pub mod error;
 pub mod grammar;
@@ -13,6 +14,10 @@ pub mod tenant;
 pub mod tiered;
 pub mod workload;
 
+pub use crate::bench::{
+    run_bench, BenchReport, BenchSemantic, BenchSuiteName, BenchSuiteResult, BenchSuiteSelection,
+    BenchTiming, DEFAULT_BENCH_ITERATIONS, MAX_BENCH_ITERATIONS,
+};
 pub use crate::disagg::{
     ClusterRequest, DisaggCluster, DisaggConfig, DisaggStats, RequestSummary, RoutingStrategy,
     DECODE_TOKEN_BASE, DECODE_TOKEN_STRIDE, MAX_ARRIVAL_TICK, MAX_CHUNK_TOKEN_BUDGET,

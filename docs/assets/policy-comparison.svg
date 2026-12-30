@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" role="img" aria-label="radix-kv-scheduler v0.2.0 deterministic policy comparison">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .card { fill: #1e293b; stroke: #334155; stroke-width: 1.5; rx: 10; }
+      .title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 20px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 12.5px; fill: #94a3b8; }
+      .card-hdr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; fill: #f1f5f9; }
+      .label { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; fill: #cbd5e1; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 700; fill: #f8fafc; }
+      .note { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #94a3b8; }
+      .track { fill: #0f172a; stroke: #334155; stroke-width: 1; rx: 4; }
+      .bar-win { fill: #10b981; rx: 4; }
+      .bar-base { fill: #64748b; rx: 4; }
+      .bar-accent { fill: #38bdf8; rx: 4; }
+      .bar-warn { fill: #f59e0b; rx: 4; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="560"/>
+
+  <!-- Header -->
+  <text class="title" x="32" y="42">radix-kv-scheduler v0.2.0 — Deterministic Policy Comparison</text>
+  <text class="sub" x="32" y="64">Exact integer semantic metrics from rkv-sim bench --suite all --iterations 1 (zero wall-clock timing fields)</text>
+
+  <!-- Card 1: Radix PrefixLru vs FlatLru -->
+  <rect class="card" x="32" y="84" width="440" height="216"/>
+  <text class="card-hdr" x="50" y="112">1. Radix Eviction: PrefixLru vs FlatLru</text>
+  <text class="note" x="50" y="130">Pathological comb workload (seed=42, depth=4, cap=6)</text>
+
+  <text class="label" x="50" y="158">PrefixLru hit_rate_bps</text>
+  <rect class="track" x="50" y="166" width="310" height="16"/>
+  <rect class="bar-win" x="50" y="166" width="105" height="16"/>
+  <text class="val" id="metric-radix-hit-rate-bps" x="372" y="179">3396</text>
+
+  <text class="label" x="50" y="206">FlatLru baseline_hit_rate_bps</text>
+  <rect class="track" x="50" y="214" width="310" height="16"/>
+  <rect class="bar-base" x="50" y="214" width="88" height="16"/>
+  <text class="val" id="metric-radix-baseline-hit-rate-bps" x="372" y="227">2830</text>
+
+  <text class="label" x="50" y="258">PrefixLru hits / breaks:</text>
+  <text class="val" id="metric-radix-block-hits" x="236" y="258">18</text>
+  <text class="label" x="266" y="258">/</text>
+  <text class="val" id="metric-radix-prefix-breaks" x="282" y="258">0</text>
+
+  <text class="label" x="50" y="280">FlatLru hits / breaks / orphans:</text>
+  <text class="val" id="metric-radix-baseline-block-hits" x="286" y="280">15</text>
+  <text class="label" x="312" y="280">/</text>
+  <text class="val" id="metric-radix-baseline-prefix-breaks" x="328" y="280">2</text>
+  <text class="label" x="348" y="280">/</text>
+  <text class="val" id="metric-radix-baseline-blocks-orphaned" x="364" y="280">6</text>
+
+  <!-- Card 2: Multi-Tenant Guarded Aging vs Unaged -->
+  <rect class="card" x="488" y="84" width="440" height="216"/>
+  <text class="card-hdr" x="506" y="112">2. Multi-Tenant: Guarded Aging vs Unaged</text>
+  <text class="note" x="506" y="130">Priority-7 backlog flood vs priority-0 victim (seed=7)</text>
+
+  <text class="label" x="506" y="158">Guarded victim max_wait_ticks (lower is better)</text>
+  <rect class="track" x="506" y="166" width="310" height="16"/>
+  <rect class="bar-win" x="506" y="166" width="142" height="16"/>
+  <text class="val" id="metric-tenant-max-wait-ticks" x="828" y="179">28</text>
+
+  <text class="label" x="506" y="206">Unaged baseline_max_wait_ticks</text>
+  <rect class="track" x="506" y="214" width="310" height="16"/>
+  <rect class="bar-warn" x="506" y="214" width="310" height="16"/>
+  <text class="val" id="metric-tenant-baseline-max-wait-ticks" x="828" y="227">61</text>
+
+  <text class="label" x="506" y="258">fairness_index_bps / guarded_serves:</text>
+  <text class="val" id="metric-tenant-fairness-index-bps" x="770" y="258">7502</text>
+  <text class="label" x="814" y="258">/</text>
+  <text class="val" id="metric-tenant-guarded-serves" x="830" y="258">59</text>
+
+  <text class="label" x="506" y="280">requests_served / prefix_breaks:</text>
+  <text class="val" id="metric-tenant-requests-served" x="742" y="280">68</text>
+  <text class="label" x="772" y="280">/</text>
+  <text class="val" id="metric-tenant-prefix-breaks" x="788" y="280">0</text>
+
+  <!-- Card 3: Multi-Tier HBM -> DRAM -> NVMe -->
+  <rect class="card" x="32" y="316" width="440" height="216"/>
+  <text class="card-hdr" x="50" y="344">3. Tiered Offload: HBM+DRAM+NVMe vs HBM-Only</text>
+  <text class="note" x="50" y="362">Cyclic thrash wave (seed=11, HBM=4, DRAM=6, NVMe=8)</text>
+
+  <text class="label" x="50" y="390">Tiered simulated_total_us (lower is better)</text>
+  <rect class="track" x="50" y="398" width="310" height="16"/>
+  <rect class="bar-accent" x="50" y="398" width="177" height="16"/>
+  <text class="val" id="metric-tiered-simulated-total-us" x="372" y="411">148040</text>
+
+  <text class="label" x="50" y="438">HBM-only no_offload_baseline_us</text>
+  <rect class="track" x="50" y="446" width="310" height="16"/>
+  <rect class="bar-base" x="50" y="446" width="310" height="16"/>
+  <text class="val" id="metric-tiered-no-offload-baseline-us" x="372" y="459">260000</text>
+
+  <text class="label" x="50" y="490">latency_saved_us:</text>
+  <text class="val" id="metric-tiered-latency-saved-us" x="190" y="490">111960</text>
+
+  <text class="label" x="50" y="512">dram_promotions / nvme_promotions:</text>
+  <text class="val" id="metric-tiered-dram-promotions" x="304" y="512">12</text>
+  <text class="label" x="330" y="512">/</text>
+  <text class="val" id="metric-tiered-nvme-promotions" x="346" y="512">18</text>
+
+  <!-- Card 4: Disaggregated P/D Routing -->
+  <rect class="card" x="488" y="316" width="440" height="216"/>
+  <text class="card-hdr" x="506" y="344">4. Disagg P/D: PrefixAffinity vs RoundRobin</text>
+  <text class="note" x="506" y="362">Skewed multi-agent burst (seed=42, P=4, D=2)</text>
+
+  <text class="label" x="506" y="390">PrefixAffinity prefill_hit_rate_bps</text>
+  <rect class="track" x="506" y="398" width="310" height="16"/>
+  <rect class="bar-win" x="506" y="398" width="163" height="16"/>
+  <text class="val" id="metric-disagg-prefill-hit-rate-bps" x="828" y="411">5250</text>
+
+  <text class="label" x="506" y="438">RoundRobin baseline_prefill_hit_rate_bps</text>
+  <rect class="track" x="506" y="446" width="310" height="16"/>
+  <rect class="bar-base" x="506" y="446" width="4" height="16"/>
+  <text class="val" id="metric-disagg-baseline-prefill-hit-rate-bps" x="828" y="459">0</text>
+
+  <text class="label" x="506" y="490">prefill_block_hits (PA / RR):</text>
+  <text class="val" id="metric-disagg-prefill-block-hits" x="722" y="490">84</text>
+  <text class="label" x="752" y="490">/</text>
+  <text class="val" id="metric-disagg-baseline-prefill-block-hits" x="768" y="490">0</text>
+
+  <text class="label" x="506" y="512">p50_ttft / p95_ttft / p99_tpot (ticks):</text>
+  <text class="val" id="metric-disagg-p50-ttft-ticks" x="794" y="512">2</text>
+  <text class="label" x="810" y="512">/</text>
+  <text class="val" id="metric-disagg-p95-ttft-ticks" x="824" y="512">2</text>
+  <text class="label" x="840" y="512">/</text>
+  <text class="val" id="metric-disagg-p99-tpot-ticks" x="854" y="512">1</text>
+</svg>
