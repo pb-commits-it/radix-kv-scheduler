@@ -222,34 +222,186 @@ impl Scheduler {
         self.mutant == Some(m)
     }
 
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    pub fn free_block_count(&self) -> u32 {
+        u32::try_from(self.free_blocks.len()).unwrap_or(u32::MAX)
+    }
+
+    pub fn active_seq_count(&self) -> usize {
+        self.seqs.len()
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub fn seq_ids(&self) -> Vec<&str> {
+        self.seqs.keys().map(String::as_str).collect()
+    }
+
+    pub fn lease_ids(&self) -> Vec<&str> {
+        self.leases.keys().map(String::as_str).collect()
+    }
+
+    pub fn lease_tip(&self, lease_id: &str) -> Option<BlockId> {
+        self.leases.get(lease_id).copied()
+    }
+
+    /// Iteratively walks `tip -> parent_id -> ... -> None` without recursion.
+    pub fn block_ancestor_chain(&self, tip: BlockId) -> Vec<BlockId> {
+        let mut chain = Vec::new();
+        let mut cur = Some(tip);
+        let limit = self.slots.len();
+        while let Some(id) = cur {
+            if chain.len() >= limit {
+                break;
+            }
+            match self.slots.get(id as usize) {
+                Some(Slot::Sealed(b)) => {
+                    chain.push(id);
+                    cur = b.parent_id;
+                }
+                _ => break,
+            }
+        }
+        chain
+    }
+
+    /// Iteratively inserts `tip` and all its ancestors into `out`, stopping early upon hitting
+    /// an already-present ancestor (whose ancestors are already in `out`).
+    pub fn collect_ancestor_chain_into(&self, tip: BlockId, out: &mut BTreeSet<BlockId>) {
+        let mut cur = Some(tip);
+        let mut steps = 0usize;
+        let limit = self.slots.len();
+        while let Some(id) = cur {
+            if steps >= limit || !out.insert(id) {
+                break;
+            }
+            steps += 1;
+            cur = match self.slots.get(id as usize) {
+                Some(Slot::Sealed(b)) => b.parent_id,
+                _ => None,
+            };
+        }
+    }
+
+    /// Returns all physical blocks pinned by `seq_id` (sealed ancestor chain + optional partial tail).
+    pub fn seq_pinned_blocks(&self, seq_id: &str) -> Option<Vec<BlockId>> {
+        let handle = self.seqs.get(seq_id)?;
+        let mut blocks = match handle.tip {
+            Some(tip) => self.block_ancestor_chain(tip),
+            None => Vec::new(),
+        };
+        if let Some(tail) = handle.tail {
+            blocks.push(tail);
+        }
+        Some(blocks)
+    }
+
+    /// Inserts all physical blocks pinned by `seq_id` into `out`, short-circuiting shared ancestors.
+    pub fn collect_seq_pinned_into(&self, seq_id: &str, out: &mut BTreeSet<BlockId>) -> bool {
+        let Some(handle) = self.seqs.get(seq_id) else {
+            return false;
+        };
+        if let Some(tip) = handle.tip {
+            self.collect_ancestor_chain_into(tip, out);
+        }
+        if let Some(tail) = handle.tail {
+            out.insert(tail);
+        }
+        true
+    }
+
+    /// Returns the exact set of all currently pinned physical blocks (sealed pinned + all partial tails).
+    pub fn all_pinned_block_ids(&self) -> BTreeSet<BlockId> {
+        let mut out = BTreeSet::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let bid = u32::try_from(i).unwrap_or(u32::MAX);
+            match slot {
+                Slot::Sealed(b) if b.is_pinned() => {
+                    out.insert(bid);
+                }
+                Slot::Partial(_) => {
+                    out.insert(bid);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     pub fn apply(
         &mut self,
         cmd: &Command,
         allow_oom_refusal: bool,
     ) -> Result<StepOutcome, SchedError> {
+        self.apply_checked(cmd, allow_oom_refusal, |_| Ok(()))
+    }
+
+    /// Executes `cmd` through the unified transaction path and invokes `post_check(self)`
+    /// immediately before commit. If `post_check` returns `Err(e)`, rolls back all mutations
+    /// atomically with zero side effects.
+    pub fn apply_checked<F>(
+        &mut self,
+        cmd: &Command,
+        allow_oom_refusal: bool,
+        post_check: F,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         match cmd {
             Command::Admit { seq_id, tokens } => {
-                self.apply_admit(seq_id, tokens, allow_oom_refusal)
+                self.apply_admit(seq_id, tokens, allow_oom_refusal, post_check)
             }
             Command::Append { seq_id, tokens } => {
-                self.apply_append(seq_id, tokens, allow_oom_refusal)
+                self.apply_append(seq_id, tokens, allow_oom_refusal, post_check)
             }
             Command::Fork {
                 src_seq_id,
                 dst_seq_id,
-            } => self.apply_fork(src_seq_id, dst_seq_id),
-            Command::Pin { lease_id, seq_id } => self.apply_pin(lease_id, seq_id),
-            Command::Unpin { lease_id } => self.apply_unpin(lease_id),
-            Command::Release { seq_id } => self.apply_release(seq_id),
+            } => self.apply_fork(src_seq_id, dst_seq_id, post_check),
+            Command::Pin { lease_id, seq_id } => self.apply_pin(lease_id, seq_id, post_check),
+            Command::Unpin { lease_id } => {
+                post_check(self)?;
+                self.apply_unpin(lease_id)
+            }
+            Command::Release { seq_id } => {
+                post_check(self)?;
+                self.apply_release(seq_id)
+            }
         }
     }
 
-    fn apply_admit(
+    fn apply_admit<F>(
         &mut self,
         seq_id: &str,
         tokens: &[TokenId],
         allow_oom_refusal: bool,
-    ) -> Result<StepOutcome, SchedError> {
+        post_check: F,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         // Precheck (1): duplicate active seq_id.
         if self.seqs.contains_key(seq_id) {
             return Err(SchedError::new(
@@ -301,6 +453,16 @@ impl Scheduler {
 
         match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo) {
             Ok(()) => {
+                if let Err(err) = post_check(self) {
+                    self.rollback_transaction(
+                        undo,
+                        saved_stats,
+                        saved_clock,
+                        saved_alloc_seq,
+                        saved_committed,
+                    );
+                    return Err(err);
+                }
                 self.clock = next_tick;
                 self.committed_input_tokens = next_committed;
                 self.stats.commands_executed = next_cmds;
@@ -335,12 +497,16 @@ impl Scheduler {
         }
     }
 
-    fn apply_append(
+    fn apply_append<F>(
         &mut self,
         seq_id: &str,
         tokens: &[TokenId],
         allow_oom_refusal: bool,
-    ) -> Result<StepOutcome, SchedError> {
+        post_check: F,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         // Precheck (1): unknown seq_id.
         let prev_handle = match self.seqs.get(seq_id) {
             Some(h) => h.clone(),
@@ -385,6 +551,16 @@ impl Scheduler {
 
         match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo) {
             Ok(()) => {
+                if let Err(err) = post_check(self) {
+                    self.rollback_transaction(
+                        undo,
+                        saved_stats,
+                        saved_clock,
+                        saved_alloc_seq,
+                        saved_committed,
+                    );
+                    return Err(err);
+                }
                 self.clock = next_tick;
                 self.committed_input_tokens = next_committed;
                 self.stats.commands_executed = next_cmds;
@@ -419,11 +595,15 @@ impl Scheduler {
         }
     }
 
-    fn apply_fork(
+    fn apply_fork<F>(
         &mut self,
         src_seq_id: &str,
         dst_seq_id: &str,
-    ) -> Result<StepOutcome, SchedError> {
+        post_check: F,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         // Precheck (1): unknown src_seq_id.
         let src = match self.seqs.get(src_seq_id) {
             Some(h) => h.clone(),
@@ -550,6 +730,20 @@ impl Scheduler {
             fork_pin_ops += 1;
         }
         self.seqs.insert(dst_seq_id.to_string(), src);
+        if let Err(err) = post_check(self) {
+            self.seqs.remove(dst_seq_id);
+            if let Some((tip_id, pins)) = new_tip_pins {
+                if let Slot::Sealed(b) = &mut self.slots[tip_id as usize] {
+                    b.direct_pins = pins.saturating_sub(1);
+                }
+            }
+            if let Some((tail_id, refs)) = new_tail_refs {
+                if let Slot::Partial(p) = &mut self.slots[tail_id as usize] {
+                    p.cow_refs = refs.saturating_sub(1);
+                }
+            }
+            return Err(err);
+        }
         self.clock = next_tick;
         self.stats.commands_executed = next_cmds;
         self.stats.forks = next_forks;
@@ -561,7 +755,15 @@ impl Scheduler {
         })
     }
 
-    fn apply_pin(&mut self, lease_id: &str, seq_id: &str) -> Result<StepOutcome, SchedError> {
+    fn apply_pin<F>(
+        &mut self,
+        lease_id: &str,
+        seq_id: &str,
+        post_check: F,
+    ) -> Result<StepOutcome, SchedError>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
         // Precheck (1): duplicate lease_id.
         if self.leases.contains_key(lease_id) {
             return Err(SchedError::new(
@@ -625,6 +827,13 @@ impl Scheduler {
             b.direct_pins = new_pins;
         }
         self.leases.insert(lease_id.to_string(), tip_id);
+        if let Err(err) = post_check(self) {
+            self.leases.remove(lease_id);
+            if let Slot::Sealed(b) = &mut self.slots[tip_id as usize] {
+                b.direct_pins = new_pins.saturating_sub(1);
+            }
+            return Err(err);
+        }
         self.clock = next_tick;
         self.stats.commands_executed = next_cmds;
 

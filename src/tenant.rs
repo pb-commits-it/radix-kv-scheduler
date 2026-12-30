@@ -1,0 +1,1603 @@
+//! Multi-tenant fair-share KV quota and starvation-free priority scheduler.
+//!
+//! Layers per-tenant namespace isolation, full-charge hard quotas, exact integer proportional
+//! soft/fair-share attribution, two-band priority-aging with least-recently-served guarded
+//! fairness, weighted Deficit Round Robin (DRR), OOM capacity reservation, dependency-safe
+//! `Release`/`Unpin` bypass, and state-versioned blocked-head memoization atop [`Scheduler`].
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::error::{ErrorCode, InvariantError, SchedError};
+use crate::grammar::{is_valid_id, Command, MAX_TOKENS_PER_CMD};
+use crate::model::{BlockId, Policy, StepOutcome};
+use crate::scheduler::Scheduler;
+
+pub const MAX_TENANTS: usize = 256;
+pub const MAX_QUEUED_REQUESTS: usize = 4_096;
+pub const MAX_TENANT_WEIGHT: u32 = 1_000;
+pub const MAX_PRIORITY: u8 = 7;
+pub const MAX_AGING_INTERVAL: u64 = 10_000;
+pub const MAX_STARVATION_TICKS: u64 = 50_000;
+pub const MAX_DRR_QUANTUM_TOKENS: u64 = 65_536;
+pub const MAX_SIM_TICKS: u64 = 200_000;
+
+fn overflow_err(ctx: &str) -> SchedError {
+    SchedError::new(
+        ErrorCode::ErrArithOverflow,
+        format!("arithmetic overflow: {ctx}"),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantConfig {
+    pub tenant_id: String,
+    pub weight: u32,
+    pub hard_quota_blocks: u32,
+    pub soft_quota_blocks: u32,
+    pub base_priority: u8,
+}
+
+impl TenantConfig {
+    fn validate(&self, capacity: u32, drr_quantum_tokens: u64) -> Result<(), SchedError> {
+        if !is_valid_id(&self.tenant_id) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!("invalid tenant_id {:?}", self.tenant_id),
+            ));
+        }
+        if !(1..=MAX_TENANT_WEIGHT).contains(&self.weight) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "tenant {} weight {} outside 1..={MAX_TENANT_WEIGHT}",
+                    self.tenant_id, self.weight
+                ),
+            ));
+        }
+        if !(1..=capacity).contains(&self.hard_quota_blocks) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "tenant {} hard_quota_blocks {} outside 1..={capacity}",
+                    self.tenant_id, self.hard_quota_blocks
+                ),
+            ));
+        }
+        if self.soft_quota_blocks > self.hard_quota_blocks {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "tenant {} soft_quota_blocks {} exceeds hard_quota_blocks {}",
+                    self.tenant_id, self.soft_quota_blocks, self.hard_quota_blocks
+                ),
+            ));
+        }
+        if self.base_priority > MAX_PRIORITY {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "tenant {} base_priority {} exceeds MAX_PRIORITY ({MAX_PRIORITY})",
+                    self.tenant_id, self.base_priority
+                ),
+            ));
+        }
+        drr_quantum_tokens
+            .checked_mul(u64::from(self.weight))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| overflow_err("deficit_cap"))?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FairShareConfig {
+    pub aging_interval: u64,
+    pub max_starvation_ticks: u64,
+    pub drr_quantum_tokens: u64,
+}
+
+impl Default for FairShareConfig {
+    fn default() -> Self {
+        Self {
+            aging_interval: 8,
+            max_starvation_ticks: 32,
+            drr_quantum_tokens: 16,
+        }
+    }
+}
+
+impl FairShareConfig {
+    fn validate(&self) -> Result<(), SchedError> {
+        if !(1..=MAX_AGING_INTERVAL).contains(&self.aging_interval) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "aging_interval {} outside 1..={MAX_AGING_INTERVAL}",
+                    self.aging_interval
+                ),
+            ));
+        }
+        if !(self.aging_interval..=MAX_STARVATION_TICKS).contains(&self.max_starvation_ticks) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "max_starvation_ticks {} outside {}..={MAX_STARVATION_TICKS}",
+                    self.max_starvation_ticks, self.aging_interval
+                ),
+            ));
+        }
+        if !(1..=MAX_DRR_QUANTUM_TOKENS).contains(&self.drr_quantum_tokens) {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!(
+                    "drr_quantum_tokens {} outside 1..={MAX_DRR_QUANTUM_TOKENS}",
+                    self.drr_quantum_tokens
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockedCache {
+    Quota { tenant_version: u64 },
+    Oom { global_version: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedRequest {
+    request_id: u64,
+    priority: u8,
+    enqueued_tick: u64,
+    cost_tokens: u64,
+    command: Command,
+    blocked: Option<BlockedCache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NormalRankKey {
+    eff_prio: Reverse<u8>,
+    under_soft_quota: Reverse<bool>,
+    deficit_ready: Reverse<bool>,
+    deficit: Reverse<u64>,
+    enqueued_tick: u64,
+    request_id: u64,
+    tenant_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedRequest {
+    pub request_id: u64,
+    pub tenant_id: String,
+    pub enqueued_tick: u64,
+    pub served_tick: u64,
+    pub wait_ticks: u64,
+    pub guarded: bool,
+    pub bypassed: bool,
+    pub cost_tokens: u64,
+    pub step: StepOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickOutcome {
+    pub tick: u64,
+    pub served: Option<ServedRequest>,
+    pub oom_reservation_active: bool,
+    pub reservation_deferrals: u64,
+    pub quota_deferrals: u64,
+    pub oom_deferrals: u64,
+    pub stalled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrainStatus {
+    Completed {
+        ticks_elapsed: u64,
+        requests_served: u64,
+    },
+    TickBudgetExhausted {
+        ticks_elapsed: u64,
+        remaining_queued: usize,
+    },
+    Stalled {
+        ticks_elapsed: u64,
+        remaining_queued: usize,
+        quota_blocked: usize,
+        oom_blocked: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantUsage {
+    pub tenant_id: String,
+    pub weight: u32,
+    pub base_priority: u8,
+    pub hard_quota_blocks: u32,
+    pub soft_quota_blocks: u32,
+    pub attributed_blocks: u32,
+    pub exclusive_blocks: u32,
+    pub shared_blocks: u32,
+    pub fair_share_milli: u64,
+    pub active_seqs: u32,
+    pub active_leases: u32,
+    pub queued_requests: u32,
+    pub requests_enqueued: u64,
+    pub requests_served: u64,
+    pub tokens_served: u64,
+    pub max_wait_ticks: u64,
+    pub quota_deferrals: u64,
+    pub oom_deferrals: u64,
+    pub reservation_deferrals: u64,
+    pub bypassed_releases: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TenantSchedulerStats {
+    pub ticks_executed: u64,
+    pub requests_enqueued: u64,
+    pub requests_served: u64,
+    pub guarded_serves: u64,
+    pub bypassed_releases: u64,
+    pub quota_deferrals: u64,
+    pub oom_deferrals: u64,
+    pub reservation_deferrals: u64,
+    pub max_wait_ticks: u64,
+    pub trial_ingests: u64,
+    pub memoized_skips: u64,
+}
+
+struct TenantState {
+    config: TenantConfig,
+    active_seqs: BTreeSet<String>,
+    active_leases: BTreeMap<String, BlockId>,
+    pinned_blocks: BTreeSet<BlockId>,
+    queue: VecDeque<QueuedRequest>,
+    deficit: u64,
+    last_served_tick: u64,
+    quota_version: u64,
+    requests_enqueued: u64,
+    requests_served: u64,
+    tokens_served: u64,
+    max_wait_ticks: u64,
+    quota_deferrals: u64,
+    oom_deferrals: u64,
+    reservation_deferrals: u64,
+    bypassed_releases: u64,
+}
+
+impl TenantState {
+    fn new(config: TenantConfig) -> Self {
+        Self {
+            config,
+            active_seqs: BTreeSet::new(),
+            active_leases: BTreeMap::new(),
+            pinned_blocks: BTreeSet::new(),
+            queue: VecDeque::new(),
+            deficit: 0,
+            last_served_tick: 0,
+            quota_version: 0,
+            requests_enqueued: 0,
+            requests_served: 0,
+            tokens_served: 0,
+            max_wait_ticks: 0,
+            quota_deferrals: 0,
+            oom_deferrals: 0,
+            reservation_deferrals: 0,
+            bypassed_releases: 0,
+        }
+    }
+}
+
+fn namespaced_id(tenant_id: &str, local_id: &str) -> String {
+    let mut s = String::with_capacity(tenant_id.len() + 1 + local_id.len());
+    s.push_str(tenant_id);
+    s.push('/');
+    s.push_str(local_id);
+    s
+}
+
+fn namespaced_command(tenant_id: &str, cmd: &Command) -> Command {
+    match cmd {
+        Command::Admit { seq_id, tokens } => Command::Admit {
+            seq_id: namespaced_id(tenant_id, seq_id),
+            tokens: tokens.clone(),
+        },
+        Command::Append { seq_id, tokens } => Command::Append {
+            seq_id: namespaced_id(tenant_id, seq_id),
+            tokens: tokens.clone(),
+        },
+        Command::Fork {
+            src_seq_id,
+            dst_seq_id,
+        } => Command::Fork {
+            src_seq_id: namespaced_id(tenant_id, src_seq_id),
+            dst_seq_id: namespaced_id(tenant_id, dst_seq_id),
+        },
+        Command::Pin { lease_id, seq_id } => Command::Pin {
+            lease_id: namespaced_id(tenant_id, lease_id),
+            seq_id: namespaced_id(tenant_id, seq_id),
+        },
+        Command::Unpin { lease_id } => Command::Unpin {
+            lease_id: namespaced_id(tenant_id, lease_id),
+        },
+        Command::Release { seq_id } => Command::Release {
+            seq_id: namespaced_id(tenant_id, seq_id),
+        },
+    }
+}
+
+fn command_cost_tokens(cmd: &Command) -> u64 {
+    match cmd {
+        Command::Admit { tokens, .. } | Command::Append { tokens, .. } => tokens.len() as u64,
+        Command::Fork { .. }
+        | Command::Pin { .. }
+        | Command::Unpin { .. }
+        | Command::Release { .. } => 1,
+    }
+}
+
+fn is_allocating_command(cmd: &Command) -> bool {
+    matches!(cmd, Command::Admit { .. } | Command::Append { .. })
+}
+
+fn validate_command_ids_and_tokens(cmd: &Command) -> Result<(), SchedError> {
+    let check_id = |id: &str| -> Result<(), SchedError> {
+        if !is_valid_id(id) {
+            return Err(SchedError::new(
+                ErrorCode::ErrParseInvalidId,
+                format!("invalid local identifier {id:?}"),
+            ));
+        }
+        Ok(())
+    };
+    match cmd {
+        Command::Admit { seq_id, tokens } | Command::Append { seq_id, tokens } => {
+            check_id(seq_id)?;
+            if tokens.is_empty() {
+                return Err(SchedError::new(
+                    ErrorCode::ErrParseArity,
+                    "ADMIT/APPEND requires at least one token",
+                ));
+            }
+            if tokens.len() > MAX_TOKENS_PER_CMD {
+                return Err(SchedError::new(
+                    ErrorCode::ErrLimitTokensPerCmd,
+                    format!("token count {} exceeds MAX_TOKENS_PER_CMD", tokens.len()),
+                ));
+            }
+        }
+        Command::Fork {
+            src_seq_id,
+            dst_seq_id,
+        } => {
+            check_id(src_seq_id)?;
+            check_id(dst_seq_id)?;
+        }
+        Command::Pin { lease_id, seq_id } => {
+            check_id(lease_id)?;
+            check_id(seq_id)?;
+        }
+        Command::Unpin { lease_id } => check_id(lease_id)?,
+        Command::Release { seq_id } => check_id(seq_id)?,
+    }
+    Ok(())
+}
+
+fn command_references_seq(cmd: &Command, target_seq: &str) -> bool {
+    match cmd {
+        Command::Admit { seq_id, .. }
+        | Command::Append { seq_id, .. }
+        | Command::Pin { seq_id, .. }
+        | Command::Release { seq_id } => seq_id == target_seq,
+        Command::Fork {
+            src_seq_id,
+            dst_seq_id,
+        } => src_seq_id == target_seq || dst_seq_id == target_seq,
+        Command::Unpin { .. } => false,
+    }
+}
+
+fn command_references_lease(cmd: &Command, target_lease: &str) -> bool {
+    match cmd {
+        Command::Pin { lease_id, .. } | Command::Unpin { lease_id } => lease_id == target_lease,
+        _ => false,
+    }
+}
+
+fn adjust_block_fair_share(
+    holders: &BTreeSet<String>,
+    fair_share_milli: &mut BTreeMap<String, u64>,
+    add: bool,
+) -> Result<(), SchedError> {
+    let k = holders.len() as u64;
+    if k == 0 {
+        return Ok(());
+    }
+    let base = 1_000u64 / k;
+    let rem = (1_000u64 % k) as usize;
+    for (idx, tid) in holders.iter().enumerate() {
+        let share = if idx < rem { base + 1 } else { base };
+        let entry = fair_share_milli.entry(tid.clone()).or_insert(0);
+        if add {
+            *entry = entry
+                .checked_add(share)
+                .ok_or_else(|| overflow_err("fair_share_milli"))?;
+        } else {
+            *entry = entry
+                .checked_sub(share)
+                .ok_or_else(|| overflow_err("fair_share_milli underflow"))?;
+        }
+    }
+    Ok(())
+}
+
+pub struct TenantScheduler {
+    scheduler: Scheduler,
+    fair_share: FairShareConfig,
+    tenants: BTreeMap<String, TenantState>,
+    block_holders: BTreeMap<BlockId, BTreeSet<String>>,
+    fair_share_milli: BTreeMap<String, u64>,
+    tick: u64,
+    next_request_id: u64,
+    total_queued: usize,
+    global_capacity_version: u64,
+    stats: TenantSchedulerStats,
+}
+
+impl TenantScheduler {
+    pub fn new(
+        capacity: u32,
+        block_size: u32,
+        policy: Policy,
+        fair_share: FairShareConfig,
+    ) -> Result<Self, SchedError> {
+        fair_share.validate()?;
+        let scheduler = Scheduler::new(capacity, block_size, policy)?;
+        Ok(Self {
+            scheduler,
+            fair_share,
+            tenants: BTreeMap::new(),
+            block_holders: BTreeMap::new(),
+            fair_share_milli: BTreeMap::new(),
+            tick: 0,
+            next_request_id: 1,
+            total_queued: 0,
+            global_capacity_version: 0,
+            stats: TenantSchedulerStats::default(),
+        })
+    }
+
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
+    pub fn fair_share_config(&self) -> &FairShareConfig {
+        &self.fair_share
+    }
+
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub fn total_queued(&self) -> usize {
+        self.total_queued
+    }
+
+    pub fn tenant_count(&self) -> usize {
+        self.tenants.len()
+    }
+
+    pub fn stats(&self) -> &TenantSchedulerStats {
+        &self.stats
+    }
+
+    pub fn unique_pinned_blocks(&self) -> usize {
+        self.block_holders.len()
+    }
+
+    pub fn register_tenant(&mut self, config: TenantConfig) -> Result<(), SchedError> {
+        config.validate(
+            self.scheduler.capacity(),
+            self.fair_share.drr_quantum_tokens,
+        )?;
+        if self.tenants.contains_key(&config.tenant_id) {
+            return Err(SchedError::new(
+                ErrorCode::ErrDuplicateTenant,
+                format!("tenant {} is already registered", config.tenant_id),
+            ));
+        }
+        if self.tenants.len() >= MAX_TENANTS {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitTenants,
+                format!("registered tenants reached MAX_TENANTS ({MAX_TENANTS})"),
+            ));
+        }
+        let tid = config.tenant_id.clone();
+        self.tenants.insert(tid.clone(), TenantState::new(config));
+        self.fair_share_milli.insert(tid, 0);
+        Ok(())
+    }
+
+    /// Enqueues a request into `tenant_id`'s local FIFO queue.
+    ///
+    /// Rejects requests whose token footprint can never fit `tenant_id`'s hard quota
+    /// (`ceil(tokens.len() / block_size) > hard_quota_blocks`) immediately with
+    /// `ERR_QUOTA_EXCEEDED`, and enforces `MAX_QUEUED_REQUESTS` with `ERR_LIMIT_QUEUE_FULL`,
+    /// leaving all scheduler state untouched on error.
+    pub fn enqueue(
+        &mut self,
+        tenant_id: &str,
+        command: Command,
+        priority: Option<u8>,
+    ) -> Result<u64, SchedError> {
+        let Some(tenant) = self.tenants.get(tenant_id) else {
+            return Err(SchedError::new(
+                ErrorCode::ErrUnknownTenant,
+                format!("unknown tenant {tenant_id}"),
+            ));
+        };
+        let prio = priority.unwrap_or(tenant.config.base_priority);
+        if prio > MAX_PRIORITY {
+            return Err(SchedError::new(
+                ErrorCode::ErrInvalidTenantConfig,
+                format!("request priority {prio} exceeds MAX_PRIORITY ({MAX_PRIORITY})"),
+            ));
+        }
+        validate_command_ids_and_tokens(&command)?;
+
+        // Fail-fast hard-quota check for commands that can never fit even on an empty tenant.
+        if let Command::Admit { tokens, .. } | Command::Append { tokens, .. } = &command {
+            let bs = self.scheduler.block_size() as usize;
+            let min_blocks = tokens.len().div_ceil(bs);
+            if min_blocks > tenant.config.hard_quota_blocks as usize {
+                return Err(SchedError::new(
+                    ErrorCode::ErrQuotaExceeded,
+                    format!(
+                        "tenant {tenant_id} command needs at least {min_blocks} blocks, exceeding hard_quota_blocks {}",
+                        tenant.config.hard_quota_blocks
+                    ),
+                ));
+            }
+        }
+
+        if self.total_queued >= MAX_QUEUED_REQUESTS {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitQueueFull,
+                format!(
+                    "total queued requests reached MAX_QUEUED_REQUESTS ({MAX_QUEUED_REQUESTS})"
+                ),
+            ));
+        }
+
+        let req_id = self.next_request_id;
+        let next_req_id = req_id
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("next_request_id"))?;
+        let next_total_enq = self
+            .stats
+            .requests_enqueued
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("stats.requests_enqueued"))?;
+        let next_tenant_enq = tenant
+            .requests_enqueued
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("tenant.requests_enqueued"))?;
+        let cost_tokens = command_cost_tokens(&command);
+
+        self.next_request_id = next_req_id;
+        self.total_queued += 1;
+        self.stats.requests_enqueued = next_total_enq;
+        let tenant_mut = self.tenants.get_mut(tenant_id).expect("checked tenant");
+        tenant_mut.requests_enqueued = next_tenant_enq;
+        tenant_mut.queue.push_back(QueuedRequest {
+            request_id: req_id,
+            priority: prio,
+            enqueued_tick: self.tick,
+            cost_tokens,
+            command,
+            blocked: None,
+        });
+        Ok(req_id)
+    }
+
+    /// Computes exact integer Jain's fairness index in basis points (`0..=10_000`) over all
+    /// tenants with demand (`requests_enqueued > 0`), including starved tenants with zero
+    /// served tokens.
+    ///
+    /// Convention: returns `10_000` when no tenant has demand or when every demanding tenant
+    /// has `tokens_served == 0` (e.g., before any tick has served tokens).
+    pub fn fairness_index_bps(&self) -> Result<u64, SchedError> {
+        let mut xs: Vec<u128> = Vec::new();
+        for tenant in self.tenants.values() {
+            if tenant.requests_enqueued > 0 {
+                let scaled = u128::from(tenant.tokens_served)
+                    .checked_mul(1_000_000)
+                    .ok_or_else(|| overflow_err("jain x_t scale"))?;
+                let x_t = scaled / u128::from(tenant.config.weight);
+                xs.push(x_t);
+            }
+        }
+        if xs.is_empty() {
+            return Ok(10_000);
+        }
+        let mut sum_x: u128 = 0;
+        let mut sum_x_sq: u128 = 0;
+        for &x in &xs {
+            sum_x = sum_x
+                .checked_add(x)
+                .ok_or_else(|| overflow_err("jain sum_x"))?;
+            let x_sq = x.checked_mul(x).ok_or_else(|| overflow_err("jain x_t^2"))?;
+            sum_x_sq = sum_x_sq
+                .checked_add(x_sq)
+                .ok_or_else(|| overflow_err("jain sum_x_sq"))?;
+        }
+        if sum_x == 0 {
+            return Ok(10_000);
+        }
+        let num = sum_x
+            .checked_mul(sum_x)
+            .and_then(|v| v.checked_mul(10_000))
+            .ok_or_else(|| overflow_err("jain numerator"))?;
+        let den = (xs.len() as u128)
+            .checked_mul(sum_x_sq)
+            .ok_or_else(|| overflow_err("jain denominator"))?;
+        Ok((num / den) as u64)
+    }
+
+    pub fn tenant_usage(&self, tenant_id: &str) -> Option<TenantUsage> {
+        let t = self.tenants.get(tenant_id)?;
+        let mut exclusive_blocks: u32 = 0;
+        let mut shared_blocks: u32 = 0;
+        for bid in &t.pinned_blocks {
+            if let Some(holders) = self.block_holders.get(bid) {
+                if holders.len() <= 1 {
+                    exclusive_blocks += 1;
+                } else {
+                    shared_blocks += 1;
+                }
+            }
+        }
+        let fair_share_milli = self.fair_share_milli.get(tenant_id).copied().unwrap_or(0);
+        Some(TenantUsage {
+            tenant_id: t.config.tenant_id.clone(),
+            weight: t.config.weight,
+            base_priority: t.config.base_priority,
+            hard_quota_blocks: t.config.hard_quota_blocks,
+            soft_quota_blocks: t.config.soft_quota_blocks,
+            attributed_blocks: u32::try_from(t.pinned_blocks.len()).unwrap_or(u32::MAX),
+            exclusive_blocks,
+            shared_blocks,
+            fair_share_milli,
+            active_seqs: u32::try_from(t.active_seqs.len()).unwrap_or(u32::MAX),
+            active_leases: u32::try_from(t.active_leases.len()).unwrap_or(u32::MAX),
+            queued_requests: u32::try_from(t.queue.len()).unwrap_or(u32::MAX),
+            requests_enqueued: t.requests_enqueued,
+            requests_served: t.requests_served,
+            tokens_served: t.tokens_served,
+            max_wait_ticks: t.max_wait_ticks,
+            quota_deferrals: t.quota_deferrals,
+            oom_deferrals: t.oom_deferrals,
+            reservation_deferrals: t.reservation_deferrals,
+            bypassed_releases: t.bypassed_releases,
+        })
+    }
+
+    pub fn all_tenant_usages(&self) -> Vec<TenantUsage> {
+        self.tenants
+            .keys()
+            .filter_map(|tid| self.tenant_usage(tid))
+            .collect()
+    }
+
+    /// Executes one deterministic scheduling tick, serving at most one request.
+    ///
+    /// Ranking uses two bands:
+    /// - Guarded band (`wait >= max_starvation_ticks`): ordered by least-recently-served tenant
+    ///   `(last_served_tick ASC, enqueued_tick ASC, request_id ASC, tenant_id ASC)` so each other
+    ///   tenant receives at most one guarded turn ahead of a waiting head, bounding feasible head
+    ///   wait to `max_starvation_ticks + (tenant_count - 1)` ticks.
+    /// - Normal band (`wait < max_starvation_ticks`): priority-aged effective priority, soft-quota
+    ///   headroom, DRR deficit readiness and balance, then age and deterministic IDs.
+    ///
+    /// Priority strictly dominates DRR; proportional weighted DRR fair share applies among
+    /// competing tenants within the same effective-priority band.
+    pub fn schedule_tick(&mut self) -> Result<TickOutcome, SchedError> {
+        let next_tick = self
+            .tick
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("tenant tick"))?;
+        if next_tick > MAX_SIM_TICKS {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitSimTicks,
+                format!("simulation tick {next_tick} exceeds MAX_SIM_TICKS ({MAX_SIM_TICKS})"),
+            ));
+        }
+        let next_ticks_exec = self
+            .stats
+            .ticks_executed
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("ticks_executed"))?;
+        self.tick = next_tick;
+        self.stats.ticks_executed = next_ticks_exec;
+
+        if self.total_queued == 0 {
+            return Ok(TickOutcome {
+                tick: self.tick,
+                served: None,
+                oom_reservation_active: false,
+                reservation_deferrals: 0,
+                quota_deferrals: 0,
+                oom_deferrals: 0,
+                stalled: false,
+            });
+        }
+
+        // Partition non-empty tenants into guarded (Band 1) and normal (Band 2).
+        let mut guarded: Vec<(u64, u64, u64, String)> = Vec::new();
+        let mut normal_meta: Vec<(String, u8, u64, u64, u64)> = Vec::new();
+
+        for (tid, t) in &self.tenants {
+            let Some(head) = t.queue.front() else {
+                continue;
+            };
+            let wait = self
+                .tick
+                .checked_sub(head.enqueued_tick)
+                .ok_or_else(|| overflow_err("wait_ticks"))?;
+            if wait >= self.fair_share.max_starvation_ticks {
+                guarded.push((
+                    t.last_served_tick,
+                    head.enqueued_tick,
+                    head.request_id,
+                    tid.clone(),
+                ));
+            } else {
+                let age_boost = (wait / self.fair_share.aging_interval).min(255) as u16;
+                let eff_prio = (u16::from(head.priority) + age_boost).min(255) as u8;
+                normal_meta.push((
+                    tid.clone(),
+                    eff_prio,
+                    head.enqueued_tick,
+                    head.request_id,
+                    head.cost_tokens,
+                ));
+            }
+        }
+
+        guarded.sort();
+
+        // Top guarded key (used for OOM reservation and stall-overtake detection).
+        let top_guarded_key = guarded.first().cloned();
+        let top_guarded_tid = top_guarded_key.as_ref().map(|k| k.3.clone());
+
+        let mut oom_reservation_active = false;
+        let mut tick_res_def: u64 = 0;
+        let mut tick_quota_def: u64 = 0;
+        let mut tick_oom_def: u64 = 0;
+
+        // Pass 1: Evaluate Band 1 (guarded) candidates in strict least-recently-served + age order.
+        for (_, _, _, tid) in &guarded {
+            let is_top_guarded = top_guarded_tid.as_deref() == Some(tid.as_str());
+            if let Some(served) = self.evaluate_candidate(
+                tid,
+                true,
+                is_top_guarded,
+                &mut oom_reservation_active,
+                &mut tick_res_def,
+                &mut tick_quota_def,
+                &mut tick_oom_def,
+            )? {
+                return Ok(TickOutcome {
+                    tick: self.tick,
+                    served: Some(served),
+                    oom_reservation_active,
+                    reservation_deferrals: tick_res_def,
+                    quota_deferrals: tick_quota_def,
+                    oom_deferrals: tick_oom_def,
+                    stalled: false,
+                });
+            }
+        }
+
+        // Pass 2: Evaluate Band 2 (normal) candidates with lazy DRR replenishment on top eff_prio.
+        if !normal_meta.is_empty() {
+            let max_eff_prio = normal_meta.iter().map(|m| m.1).max().unwrap_or(0);
+            let any_ready_in_top_band = normal_meta.iter().any(|(tid, eff_prio, _, _, cost)| {
+                *eff_prio == max_eff_prio
+                    && self.tenants.get(tid).is_some_and(|t| t.deficit >= *cost)
+            });
+            if !any_ready_in_top_band {
+                self.replenish_all_non_empty()?;
+            }
+
+            let mut normal_ranked: Vec<NormalRankKey> = Vec::with_capacity(normal_meta.len());
+
+            for (tid, eff_prio, enq_tick, req_id, cost) in normal_meta {
+                let t = &self.tenants[&tid];
+                let soft_limit_milli = u64::from(t.config.soft_quota_blocks)
+                    .checked_mul(1_000)
+                    .ok_or_else(|| overflow_err("soft_quota_milli"))?;
+                let fsm = self.fair_share_milli.get(&tid).copied().unwrap_or(0);
+                let under_soft_quota = fsm < soft_limit_milli;
+                let deficit_ready = t.deficit >= cost;
+                normal_ranked.push(NormalRankKey {
+                    eff_prio: Reverse(eff_prio),
+                    under_soft_quota: Reverse(under_soft_quota),
+                    deficit_ready: Reverse(deficit_ready),
+                    deficit: Reverse(t.deficit),
+                    enqueued_tick: enq_tick,
+                    request_id: req_id,
+                    tenant_id: tid,
+                });
+            }
+            normal_ranked.sort();
+
+            for key in &normal_ranked {
+                if let Some(served) = self.evaluate_candidate(
+                    &key.tenant_id,
+                    false,
+                    false,
+                    &mut oom_reservation_active,
+                    &mut tick_res_def,
+                    &mut tick_quota_def,
+                    &mut tick_oom_def,
+                )? {
+                    return Ok(TickOutcome {
+                        tick: self.tick,
+                        served: Some(served),
+                        oom_reservation_active,
+                        reservation_deferrals: tick_res_def,
+                        quota_deferrals: tick_quota_def,
+                        oom_deferrals: tick_oom_def,
+                        stalled: false,
+                    });
+                }
+            }
+        }
+
+        // Zero requests committed on this tick with non-empty queues.
+        // Determine whether any normal-band tenant can overtake `top_guarded` upon aging into Band 1.
+        let can_normal_overtake_top_guarded = if oom_reservation_active {
+            if let Some(ref tg_key) = top_guarded_key {
+                self.tenants.iter().any(|(tid, t)| {
+                    if let Some(head) = t.queue.front() {
+                        let wait = self.tick.saturating_sub(head.enqueued_tick);
+                        if wait < self.fair_share.max_starvation_ticks {
+                            let future_key = (
+                                t.last_served_tick,
+                                head.enqueued_tick,
+                                head.request_id,
+                                tid.clone(),
+                            );
+                            return future_key < *tg_key;
+                        }
+                    }
+                    false
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let stalled = self.total_queued > 0 && !can_normal_overtake_top_guarded;
+
+        Ok(TickOutcome {
+            tick: self.tick,
+            served: None,
+            oom_reservation_active,
+            reservation_deferrals: tick_res_def,
+            quota_deferrals: tick_quota_def,
+            oom_deferrals: tick_oom_def,
+            stalled,
+        })
+    }
+
+    /// Runs up to `max_ticks` ticks until all queued requests complete, an irrecoverable stall
+    /// is detected, `max_ticks` is exhausted, or `MAX_SIM_TICKS` is exceeded.
+    pub fn drain(&mut self, max_ticks: u64) -> Result<DrainStatus, SchedError> {
+        let mut ticks_elapsed: u64 = 0;
+        let mut requests_served: u64 = 0;
+
+        if self.total_queued == 0 {
+            return Ok(DrainStatus::Completed {
+                ticks_elapsed: 0,
+                requests_served: 0,
+            });
+        }
+
+        while ticks_elapsed < max_ticks && self.total_queued > 0 {
+            let outcome = self.schedule_tick()?;
+            ticks_elapsed = ticks_elapsed
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("drain ticks_elapsed"))?;
+            if outcome.served.is_some() {
+                requests_served = requests_served
+                    .checked_add(1)
+                    .ok_or_else(|| overflow_err("drain requests_served"))?;
+            }
+            if outcome.stalled {
+                let (quota_blocked, oom_blocked) = self.count_blocked_heads();
+                return Ok(DrainStatus::Stalled {
+                    ticks_elapsed,
+                    remaining_queued: self.total_queued,
+                    quota_blocked,
+                    oom_blocked,
+                });
+            }
+        }
+
+        if self.total_queued == 0 {
+            Ok(DrainStatus::Completed {
+                ticks_elapsed,
+                requests_served,
+            })
+        } else {
+            Ok(DrainStatus::TickBudgetExhausted {
+                ticks_elapsed,
+                remaining_queued: self.total_queued,
+            })
+        }
+    }
+
+    fn count_blocked_heads(&self) -> (usize, usize) {
+        let mut quota_blocked = 0usize;
+        let mut oom_blocked = 0usize;
+        for t in self.tenants.values() {
+            if let Some(head) = t.queue.front() {
+                match head.blocked {
+                    Some(BlockedCache::Quota { .. }) => quota_blocked += 1,
+                    Some(BlockedCache::Oom { .. }) | None => oom_blocked += 1,
+                }
+            }
+        }
+        (quota_blocked, oom_blocked)
+    }
+
+    fn replenish_all_non_empty(&mut self) -> Result<(), SchedError> {
+        let quantum = self.fair_share.drr_quantum_tokens;
+        for t in self.tenants.values_mut() {
+            if t.queue.is_empty() {
+                continue;
+            }
+            let add = quantum
+                .checked_mul(u64::from(t.config.weight))
+                .ok_or_else(|| overflow_err("drr replenish quantum * weight"))?;
+            let cap = add
+                .checked_mul(4)
+                .ok_or_else(|| overflow_err("drr deficit_cap"))?;
+            let next = t
+                .deficit
+                .checked_add(add)
+                .ok_or_else(|| overflow_err("drr deficit replenish"))?;
+            t.deficit = next.min(cap);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_candidate(
+        &mut self,
+        tid: &str,
+        is_guarded: bool,
+        is_top_guarded: bool,
+        oom_reservation_active: &mut bool,
+        tick_res_def: &mut u64,
+        tick_quota_def: &mut u64,
+        tick_oom_def: &mut u64,
+    ) -> Result<Option<ServedRequest>, SchedError> {
+        let (is_allocating, cached_block, tenant_qver) = {
+            let t = &self.tenants[tid];
+            let Some(head) = t.queue.front() else {
+                return Ok(None);
+            };
+            (
+                is_allocating_command(&head.command),
+                head.blocked,
+                t.quota_version,
+            )
+        };
+
+        // OOM capacity reservation skips lower-ranked allocating heads, and treats them as
+        // blocked for the dependency-safe Release/Unpin bypass so completable workloads
+        // never stall waiting for freed blocks.
+        if *oom_reservation_active && is_allocating {
+            *tick_res_def = tick_res_def
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("tick_res_def"))?;
+            self.stats.reservation_deferrals = self
+                .stats
+                .reservation_deferrals
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("stats.reservation_deferrals"))?;
+            if let Some(t) = self.tenants.get_mut(tid) {
+                t.reservation_deferrals = t
+                    .reservation_deferrals
+                    .checked_add(1)
+                    .ok_or_else(|| overflow_err("tenant.reservation_deferrals"))?;
+            }
+            return self.try_dependency_safe_bypass(tid, is_guarded);
+        }
+
+        // Memoized blocked-head short-circuit (avoids repeated O(tokens) trial ingests when
+        // neither the tenant's own quota state nor global capacity has freed blocks).
+        match cached_block {
+            Some(BlockedCache::Quota { tenant_version }) if tenant_version == tenant_qver => {
+                self.stats.memoized_skips = self
+                    .stats
+                    .memoized_skips
+                    .checked_add(1)
+                    .ok_or_else(|| overflow_err("memoized_skips"))?;
+                self.record_quota_deferral(tid, tick_quota_def)?;
+                return self.try_dependency_safe_bypass(tid, is_guarded);
+            }
+            Some(BlockedCache::Oom { global_version })
+                if global_version == self.global_capacity_version =>
+            {
+                self.stats.memoized_skips = self
+                    .stats
+                    .memoized_skips
+                    .checked_add(1)
+                    .ok_or_else(|| overflow_err("memoized_skips"))?;
+                self.record_oom_deferral(tid, tick_oom_def)?;
+                if is_top_guarded {
+                    *oom_reservation_active = true;
+                }
+                return self.try_dependency_safe_bypass(tid, is_guarded);
+            }
+            _ => {}
+        }
+
+        let cmd = self.tenants[tid]
+            .queue
+            .front()
+            .expect("head")
+            .command
+            .clone();
+        if is_allocating {
+            self.stats.trial_ingests = self
+                .stats
+                .trial_ingests
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("trial_ingests"))?;
+        }
+
+        match self.try_execute_command(tid, &cmd) {
+            Ok(step) => {
+                let served = self.finalize_served(tid, 0, is_guarded, false, step)?;
+                Ok(Some(served))
+            }
+            Err(err) if err.code == ErrorCode::ErrQuotaExceeded => {
+                if let Some(head) = self.tenants.get_mut(tid).and_then(|t| t.queue.front_mut()) {
+                    head.blocked = Some(BlockedCache::Quota {
+                        tenant_version: tenant_qver,
+                    });
+                }
+                self.record_quota_deferral(tid, tick_quota_def)?;
+                self.try_dependency_safe_bypass(tid, is_guarded)
+            }
+            Err(err) if err.code == ErrorCode::ErrOomAllPinned => {
+                let gver = self.global_capacity_version;
+                if let Some(head) = self.tenants.get_mut(tid).and_then(|t| t.queue.front_mut()) {
+                    head.blocked = Some(BlockedCache::Oom {
+                        global_version: gver,
+                    });
+                }
+                self.record_oom_deferral(tid, tick_oom_def)?;
+                if is_top_guarded {
+                    *oom_reservation_active = true;
+                }
+                self.try_dependency_safe_bypass(tid, is_guarded)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn record_quota_deferral(
+        &mut self,
+        tid: &str,
+        tick_quota_def: &mut u64,
+    ) -> Result<(), SchedError> {
+        *tick_quota_def = tick_quota_def
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("tick_quota_def"))?;
+        self.stats.quota_deferrals = self
+            .stats
+            .quota_deferrals
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("stats.quota_deferrals"))?;
+        if let Some(t) = self.tenants.get_mut(tid) {
+            t.quota_deferrals = t
+                .quota_deferrals
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("tenant.quota_deferrals"))?;
+        }
+        Ok(())
+    }
+
+    fn record_oom_deferral(&mut self, tid: &str, tick_oom_def: &mut u64) -> Result<(), SchedError> {
+        *tick_oom_def = tick_oom_def
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("tick_oom_def"))?;
+        self.stats.oom_deferrals = self
+            .stats
+            .oom_deferrals
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("stats.oom_deferrals"))?;
+        if let Some(t) = self.tenants.get_mut(tid) {
+            t.oom_deferrals = t
+                .oom_deferrals
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("tenant.oom_deferrals"))?;
+        }
+        Ok(())
+    }
+
+    /// Scans `queue[1..]` for the earliest `Release` or `Unpin` whose target handle is currently
+    /// active for `tid` and is not referenced by any earlier queued command `queue[0..k]`.
+    fn find_dependency_safe_bypass_index(&self, tid: &str) -> Option<usize> {
+        let t = self.tenants.get(tid)?;
+        if t.queue.len() <= 1 {
+            return None;
+        }
+        for k in 1..t.queue.len() {
+            match &t.queue[k].command {
+                Command::Release { seq_id } => {
+                    if !t.active_seqs.contains(seq_id) {
+                        continue;
+                    }
+                    let conflicted =
+                        (0..k).any(|j| command_references_seq(&t.queue[j].command, seq_id));
+                    if !conflicted {
+                        return Some(k);
+                    }
+                }
+                Command::Unpin { lease_id } => {
+                    if !t.active_leases.contains_key(lease_id) {
+                        continue;
+                    }
+                    let conflicted =
+                        (0..k).any(|j| command_references_lease(&t.queue[j].command, lease_id));
+                    if !conflicted {
+                        return Some(k);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn try_dependency_safe_bypass(
+        &mut self,
+        tid: &str,
+        is_guarded: bool,
+    ) -> Result<Option<ServedRequest>, SchedError> {
+        let Some(idx) = self.find_dependency_safe_bypass_index(tid) else {
+            return Ok(None);
+        };
+        let cmd = self.tenants[tid].queue[idx].command.clone();
+        let step = self.try_execute_command(tid, &cmd)?;
+        let served = self.finalize_served(tid, idx, is_guarded, true, step)?;
+        Ok(Some(served))
+    }
+
+    /// Executes `cmd` for `tid` against the underlying [`Scheduler`] using `apply_checked`
+    /// (zero duplicated ingest logic; full transactional rollback on quota failure or OOM).
+    fn try_execute_command(&mut self, tid: &str, cmd: &Command) -> Result<StepOutcome, SchedError> {
+        let prev_blocks_freed = self.scheduler.stats().blocks_freed;
+
+        // Enforce explicit lease ownership on UNPIN prior to invoking Scheduler.
+        if let Command::Unpin { lease_id } = cmd {
+            if !self.tenants[tid].active_leases.contains_key(lease_id) {
+                return Err(SchedError::new(
+                    ErrorCode::ErrUnknownLease,
+                    format!("tenant {tid} does not own active lease {lease_id}"),
+                ));
+            }
+        }
+
+        let ns_cmd = namespaced_command(tid, cmd);
+        let hard_quota = self.tenants[tid].config.hard_quota_blocks as usize;
+
+        let step = match cmd {
+            Command::Admit { seq_id, .. } => {
+                let ns_seq = namespaced_id(tid, seq_id);
+                let existing_pinned = &self.tenants[tid].pinned_blocks;
+                self.scheduler.apply_checked(&ns_cmd, false, |sched| {
+                    let mut added = BTreeSet::new();
+                    sched.collect_seq_pinned_into(&ns_seq, &mut added);
+                    let mut extra = 0usize;
+                    for bid in &added {
+                        if !existing_pinned.contains(bid) {
+                            extra += 1;
+                        }
+                    }
+                    let total = existing_pinned.len() + extra;
+                    if total > hard_quota {
+                        return Err(SchedError::new(
+                            ErrorCode::ErrQuotaExceeded,
+                            format!(
+                                "tenant {tid} hard quota exceeded ({total} > {hard_quota} blocks)"
+                            ),
+                        ));
+                    }
+                    Ok(())
+                })?
+            }
+            Command::Append { .. } => {
+                let active_seqs = &self.tenants[tid].active_seqs;
+                let active_leases = &self.tenants[tid].active_leases;
+                self.scheduler.apply_checked(&ns_cmd, false, |sched| {
+                    let mut candidate = BTreeSet::new();
+                    for local_s in active_seqs {
+                        let ns_s = namespaced_id(tid, local_s);
+                        sched.collect_seq_pinned_into(&ns_s, &mut candidate);
+                    }
+                    for &tip in active_leases.values() {
+                        sched.collect_ancestor_chain_into(tip, &mut candidate);
+                    }
+                    if candidate.len() > hard_quota {
+                        return Err(SchedError::new(
+                            ErrorCode::ErrQuotaExceeded,
+                            format!(
+                                "tenant {tid} hard quota exceeded ({} > {hard_quota} blocks)",
+                                candidate.len()
+                            ),
+                        ));
+                    }
+                    Ok(())
+                })?
+            }
+            Command::Fork { .. }
+            | Command::Pin { .. }
+            | Command::Unpin { .. }
+            | Command::Release { .. } => self.scheduler.apply(&ns_cmd, false)?,
+        };
+
+        // Update tenant active handles and incremental block attribution after commit.
+        let freed_handle = matches!(cmd, Command::Release { .. } | Command::Unpin { .. });
+        {
+            let t = self.tenants.get_mut(tid).expect("tenant exists");
+            match cmd {
+                Command::Admit { seq_id, .. } => {
+                    t.active_seqs.insert(seq_id.clone());
+                }
+                Command::Append { .. } => {}
+                Command::Fork { dst_seq_id, .. } => {
+                    t.active_seqs.insert(dst_seq_id.clone());
+                }
+                Command::Pin { lease_id, .. } => {
+                    let ns_lease = namespaced_id(tid, lease_id);
+                    if let Some(tip) = self.scheduler.lease_tip(&ns_lease) {
+                        t.active_leases.insert(lease_id.clone(), tip);
+                    }
+                }
+                Command::Unpin { lease_id } => {
+                    t.active_leases.remove(lease_id);
+                }
+                Command::Release { seq_id } => {
+                    t.active_seqs.remove(seq_id);
+                }
+            }
+            t.quota_version = t
+                .quota_version
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("tenant.quota_version"))?;
+        }
+
+        self.refresh_tenant_attribution(tid)?;
+
+        if freed_handle || self.scheduler.stats().blocks_freed > prev_blocks_freed {
+            self.global_capacity_version = self
+                .global_capacity_version
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("global_capacity_version"))?;
+        }
+
+        Ok(step)
+    }
+
+    fn refresh_tenant_attribution(&mut self, tid: &str) -> Result<(), SchedError> {
+        let mut new_pinned = BTreeSet::new();
+        {
+            let t = &self.tenants[tid];
+            for local_s in &t.active_seqs {
+                let ns_s = namespaced_id(tid, local_s);
+                self.scheduler
+                    .collect_seq_pinned_into(&ns_s, &mut new_pinned);
+            }
+            for &tip in t.active_leases.values() {
+                self.scheduler
+                    .collect_ancestor_chain_into(tip, &mut new_pinned);
+            }
+        }
+
+        let old_pinned = std::mem::replace(
+            &mut self.tenants.get_mut(tid).expect("tenant").pinned_blocks,
+            new_pinned.clone(),
+        );
+
+        // Remove blocks no longer pinned by `tid`.
+        for bid in old_pinned.difference(&new_pinned) {
+            if let Some(holders) = self.block_holders.get_mut(bid) {
+                adjust_block_fair_share(holders, &mut self.fair_share_milli, false)?;
+                holders.remove(tid);
+                if holders.is_empty() {
+                    self.block_holders.remove(bid);
+                } else {
+                    adjust_block_fair_share(holders, &mut self.fair_share_milli, true)?;
+                }
+            }
+        }
+
+        // Add newly pinned blocks for `tid`.
+        for bid in new_pinned.difference(&old_pinned) {
+            let holders = self.block_holders.entry(*bid).or_default();
+            if !holders.is_empty() {
+                adjust_block_fair_share(holders, &mut self.fair_share_milli, false)?;
+            }
+            holders.insert(tid.to_string());
+            adjust_block_fair_share(holders, &mut self.fair_share_milli, true)?;
+        }
+
+        Ok(())
+    }
+
+    fn finalize_served(
+        &mut self,
+        tid: &str,
+        queue_idx: usize,
+        is_guarded: bool,
+        bypassed: bool,
+        step: StepOutcome,
+    ) -> Result<ServedRequest, SchedError> {
+        let req = self
+            .tenants
+            .get_mut(tid)
+            .expect("tenant")
+            .queue
+            .remove(queue_idx)
+            .expect("valid queue index");
+        self.total_queued -= 1;
+
+        let wait_ticks = self
+            .tick
+            .checked_sub(req.enqueued_tick)
+            .ok_or_else(|| overflow_err("wait_ticks"))?;
+
+        let next_global_served = self
+            .stats
+            .requests_served
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("stats.requests_served"))?;
+        let next_guarded = if is_guarded {
+            self.stats
+                .guarded_serves
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("stats.guarded_serves"))?
+        } else {
+            self.stats.guarded_serves
+        };
+        let next_bypassed = if bypassed {
+            self.stats
+                .bypassed_releases
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("stats.bypassed_releases"))?
+        } else {
+            self.stats.bypassed_releases
+        };
+
+        let t = self.tenants.get_mut(tid).expect("tenant");
+        let next_t_served = t
+            .requests_served
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("tenant.requests_served"))?;
+        let next_t_tokens = t
+            .tokens_served
+            .checked_add(req.cost_tokens)
+            .ok_or_else(|| overflow_err("tenant.tokens_served"))?;
+        let next_t_bypassed = if bypassed {
+            t.bypassed_releases
+                .checked_add(1)
+                .ok_or_else(|| overflow_err("tenant.bypassed_releases"))?
+        } else {
+            t.bypassed_releases
+        };
+
+        // Saturating DRR deficit debit: guarded-band requests and normal-band requests served
+        // after an insufficient replenish may legally have `deficit < cost_tokens`.
+        t.deficit = t.deficit.saturating_sub(req.cost_tokens);
+        if t.queue.is_empty() {
+            t.deficit = 0;
+        }
+        if !bypassed {
+            t.last_served_tick = self.tick;
+        }
+        t.requests_served = next_t_served;
+        t.tokens_served = next_t_tokens;
+        t.bypassed_releases = next_t_bypassed;
+        if wait_ticks > t.max_wait_ticks {
+            t.max_wait_ticks = wait_ticks;
+        }
+
+        self.stats.requests_served = next_global_served;
+        self.stats.guarded_serves = next_guarded;
+        self.stats.bypassed_releases = next_bypassed;
+        if wait_ticks > self.stats.max_wait_ticks {
+            self.stats.max_wait_ticks = wait_ticks;
+        }
+
+        Ok(ServedRequest {
+            request_id: req.request_id,
+            tenant_id: tid.to_string(),
+            enqueued_tick: req.enqueued_tick,
+            served_tick: self.tick,
+            wait_ticks,
+            guarded: is_guarded,
+            bypassed,
+            cost_tokens: req.cost_tokens,
+            step,
+        })
+    }
+
+    /// Verifies all underlying [`Scheduler`] invariants (`I1..I6`) plus multi-tenant handle
+    /// bijections, complete pin attribution (both sequences and leases), hard-quota compliance,
+    /// and exact integer proportional fair-share conservation.
+    pub fn check_invariants(&self) -> Result<(), InvariantError> {
+        self.scheduler.check_invariants()?;
+
+        if self.tenants.len() > MAX_TENANTS {
+            return Err(InvariantError::new("tenant count exceeds MAX_TENANTS"));
+        }
+
+        // Exact sequence and lease ownership bijections.
+        let mut expected_seqs: BTreeSet<String> = BTreeSet::new();
+        let mut expected_leases: BTreeMap<String, BlockId> = BTreeMap::new();
+        let mut expected_holders: BTreeMap<BlockId, BTreeSet<String>> = BTreeMap::new();
+        let mut queued_sum = 0usize;
+
+        for (tid, t) in &self.tenants {
+            queued_sum = queued_sum
+                .checked_add(t.queue.len())
+                .ok_or_else(|| InvariantError::new("queued_sum overflow"))?;
+
+            let mut recomputed_pinned = BTreeSet::new();
+            for local_s in &t.active_seqs {
+                let ns_s = namespaced_id(tid, local_s);
+                if !expected_seqs.insert(ns_s.clone()) {
+                    return Err(InvariantError::new(
+                        "duplicate namespaced sequence across tenants",
+                    ));
+                }
+                if !self
+                    .scheduler
+                    .collect_seq_pinned_into(&ns_s, &mut recomputed_pinned)
+                {
+                    return Err(InvariantError::new(
+                        "tenant active_seq missing from underlying Scheduler",
+                    ));
+                }
+            }
+            for (local_l, &tip) in &t.active_leases {
+                let ns_l = namespaced_id(tid, local_l);
+                if expected_leases.insert(ns_l.clone(), tip).is_some() {
+                    return Err(InvariantError::new(
+                        "duplicate namespaced lease across tenants",
+                    ));
+                }
+                if self.scheduler.lease_tip(&ns_l) != Some(tip) {
+                    return Err(InvariantError::new(
+                        "tenant active_lease tip mismatch against underlying Scheduler",
+                    ));
+                }
+                self.scheduler
+                    .collect_ancestor_chain_into(tip, &mut recomputed_pinned);
+            }
+
+            if recomputed_pinned != t.pinned_blocks {
+                return Err(InvariantError::new(
+                    "cached tenant pinned_blocks diverged from Scheduler",
+                ));
+            }
+            if t.pinned_blocks.len() > t.config.hard_quota_blocks as usize {
+                return Err(InvariantError::new(
+                    "tenant attributed_blocks exceeds hard_quota_blocks",
+                ));
+            }
+            for &bid in &recomputed_pinned {
+                expected_holders.entry(bid).or_default().insert(tid.clone());
+            }
+        }
+
+        let actual_seqs: BTreeSet<String> = self
+            .scheduler
+            .seq_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if actual_seqs != expected_seqs {
+            return Err(InvariantError::new(
+                "bijection violation between Scheduler active sequences and tenant ownership",
+            ));
+        }
+
+        let actual_leases: BTreeSet<String> = self
+            .scheduler
+            .lease_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let expected_lease_keys: BTreeSet<String> = expected_leases.keys().cloned().collect();
+        if actual_leases != expected_lease_keys {
+            return Err(InvariantError::new(
+                "bijection violation between Scheduler active leases and tenant ownership",
+            ));
+        }
+
+        if expected_holders != self.block_holders {
+            return Err(InvariantError::new(
+                "cached block_holders diverged from fresh recomputation",
+            ));
+        }
+
+        // Every physical pinned block in Scheduler (sequence-pinned or lease-pinned) must be
+        // attributed to at least one tenant, with zero unattributed pinned blocks.
+        let all_pinned = self.scheduler.all_pinned_block_ids();
+        let holder_keys: BTreeSet<BlockId> = self.block_holders.keys().copied().collect();
+        if all_pinned != holder_keys {
+            return Err(InvariantError::new(
+                "unattributed or stale pinned block between Scheduler and block_holders",
+            ));
+        }
+
+        // Exact proportional fair_share_milli recomputation & conservation invariant.
+        let mut expected_fair_share: BTreeMap<String, u64> =
+            self.tenants.keys().map(|k| (k.clone(), 0u64)).collect();
+        for holders in expected_holders.values() {
+            adjust_block_fair_share(holders, &mut expected_fair_share, true)
+                .map_err(|_| InvariantError::new("fair_share_milli overflow in invariant check"))?;
+        }
+        for tid in self.tenants.keys() {
+            let got = self.fair_share_milli.get(tid).copied().unwrap_or(0);
+            let exp = expected_fair_share.get(tid).copied().unwrap_or(0);
+            if got != exp {
+                return Err(InvariantError::new(
+                    "cached fair_share_milli diverged from fresh recomputation",
+                ));
+            }
+        }
+        let sum_milli: u64 = expected_fair_share
+            .values()
+            .try_fold(0u64, |acc, &v| acc.checked_add(v))
+            .ok_or_else(|| InvariantError::new("sum_milli overflow"))?;
+        let expected_sum = (self.block_holders.len() as u64)
+            .checked_mul(1_000)
+            .ok_or_else(|| InvariantError::new("expected_sum overflow"))?;
+        if sum_milli != expected_sum {
+            return Err(InvariantError::new(
+                "fair_share_milli conservation violation: sum != 1_000 * unique_pinned_blocks",
+            ));
+        }
+
+        // Verify exclusive + shared == attributed for every tenant.
+        for usage in self.all_tenant_usages() {
+            if usage.exclusive_blocks + usage.shared_blocks != usage.attributed_blocks {
+                return Err(InvariantError::new(
+                    "exclusive_blocks + shared_blocks != attributed_blocks",
+                ));
+            }
+        }
+
+        if queued_sum != self.total_queued || queued_sum > MAX_QUEUED_REQUESTS {
+            return Err(InvariantError::new(
+                "total_queued mismatch or exceeds MAX_QUEUED_REQUESTS",
+            ));
+        }
+
+        Ok(())
+    }
+}

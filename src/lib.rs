@@ -7,6 +7,7 @@ pub mod model;
 pub mod oracle;
 pub mod scheduler;
 pub mod sha256;
+pub mod tenant;
 
 pub use crate::error::{
     ErrorCode, InvariantError, OracleMismatch, ParseError, SchedError, StructuredError,
@@ -27,3 +28,9 @@ pub use crate::oracle::FlatOracle;
 pub use crate::scheduler::Mutant;
 pub use crate::scheduler::Scheduler;
 pub use crate::sha256::{chain_hash, hex_encode, hex_prefix_16, Sha256, GENESIS_HASH};
+pub use crate::tenant::{
+    DrainStatus, FairShareConfig, ServedRequest, TenantConfig, TenantScheduler,
+    TenantSchedulerStats, TenantUsage, TickOutcome, MAX_AGING_INTERVAL, MAX_DRR_QUANTUM_TOKENS,
+    MAX_PRIORITY, MAX_QUEUED_REQUESTS, MAX_SIM_TICKS, MAX_STARVATION_TICKS, MAX_TENANTS,
+    MAX_TENANT_WEIGHT,
+};

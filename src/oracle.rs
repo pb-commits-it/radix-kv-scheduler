@@ -922,7 +922,7 @@ impl FlatOracle {
                     let o_depth = u32::try_from(full_prefix.len() / bs).unwrap_or(u32::MAX);
                     let o_toks = &full_prefix[full_prefix.len() - bs..];
                     if *block_id as usize != i
-                        || *orphaned != !*reachable
+                        || *orphaned == *reachable
                         || *depth != o_depth
                         || *lru_clock != *o_clk
                         || *pinned != o_pinned

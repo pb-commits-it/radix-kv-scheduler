@@ -37,6 +37,13 @@ pub enum ErrorCode {
     ErrNoSealedPrefix,
     ErrOomAllPinned,
     ErrArithOverflow,
+    ErrInvalidTenantConfig,
+    ErrUnknownTenant,
+    ErrDuplicateTenant,
+    ErrLimitTenants,
+    ErrLimitQueueFull,
+    ErrQuotaExceeded,
+    ErrLimitSimTicks,
     ErrInvariantViolation,
     ErrOracleMismatch,
 }
@@ -79,6 +86,13 @@ impl ErrorCode {
             Self::ErrNoSealedPrefix => "ERR_NO_SEALED_PREFIX",
             Self::ErrOomAllPinned => "ERR_OOM_ALL_PINNED",
             Self::ErrArithOverflow => "ERR_ARITH_OVERFLOW",
+            Self::ErrInvalidTenantConfig => "ERR_INVALID_TENANT_CONFIG",
+            Self::ErrUnknownTenant => "ERR_UNKNOWN_TENANT",
+            Self::ErrDuplicateTenant => "ERR_DUPLICATE_TENANT",
+            Self::ErrLimitTenants => "ERR_LIMIT_TENANTS",
+            Self::ErrLimitQueueFull => "ERR_LIMIT_QUEUE_FULL",
+            Self::ErrQuotaExceeded => "ERR_QUOTA_EXCEEDED",
+            Self::ErrLimitSimTicks => "ERR_LIMIT_SIM_TICKS",
             Self::ErrInvariantViolation => "ERR_INVARIANT_VIOLATION",
             Self::ErrOracleMismatch => "ERR_ORACLE_MISMATCH",
         }
@@ -100,7 +114,8 @@ impl ErrorCode {
             | Self::ErrParseBadHeader
             | Self::ErrLimitCapacity
             | Self::ErrLimitBlockSize
-            | Self::ErrParseInvalidPolicy => 5,
+            | Self::ErrParseInvalidPolicy
+            | Self::ErrInvalidTenantConfig => 5,
             Self::ErrLimitCommands
             | Self::ErrParseUnknownCmd
             | Self::ErrParseArity
@@ -117,7 +132,13 @@ impl ErrorCode {
             | Self::ErrLimitActiveLeases
             | Self::ErrNoSealedPrefix
             | Self::ErrOomAllPinned
-            | Self::ErrArithOverflow => 7,
+            | Self::ErrArithOverflow
+            | Self::ErrUnknownTenant
+            | Self::ErrDuplicateTenant
+            | Self::ErrLimitTenants
+            | Self::ErrLimitQueueFull
+            | Self::ErrQuotaExceeded
+            | Self::ErrLimitSimTicks => 7,
             Self::ErrInvariantViolation | Self::ErrOracleMismatch => 8,
         }
     }
