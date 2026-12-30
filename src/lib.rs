@@ -1,0 +1,29 @@
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod grammar;
+pub mod json;
+pub mod model;
+pub mod oracle;
+pub mod scheduler;
+pub mod sha256;
+
+pub use crate::error::{
+    ErrorCode, InvariantError, OracleMismatch, ParseError, SchedError, StructuredError,
+};
+pub use crate::grammar::{
+    check_oracle_bounds, parse_trace, parse_trace_with_limits, read_bounded_reader, Command,
+    ParsedCommand, ParsedTrace, TraceLimits, MAX_ACTIVE_LEASES, MAX_ACTIVE_SEQS, MAX_BLOCK_SIZE,
+    MAX_CAPACITY, MAX_COMMANDS, MAX_ID_BYTES, MAX_LINE_BYTES, MAX_TOKENS_PER_CMD, MAX_TOTAL_TOKENS,
+    MAX_TRACE_BYTES, MAX_TRACE_LINES, ORACLE_MAX_BLOCK_SIZE, ORACLE_MAX_CAPACITY,
+    ORACLE_MAX_COMMANDS, ORACLE_MAX_HANDLE_CMDS, ORACLE_MAX_PREFIX_TOKENS, ORACLE_MAX_TOTAL_TOKENS,
+};
+pub use crate::model::{
+    BlockId, ChainHash, PartialTailBlock, Policy, SchedulerSnapshot, SealedBlock, SeqHandle, Slot,
+    SlotSnapshot, StateSummary, Stats, StepOutcome, TokenId,
+};
+pub use crate::oracle::FlatOracle;
+#[cfg(feature = "mutants")]
+pub use crate::scheduler::Mutant;
+pub use crate::scheduler::Scheduler;
+pub use crate::sha256::{chain_hash, hex_encode, hex_prefix_16, Sha256, GENESIS_HASH};

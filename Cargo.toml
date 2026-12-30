@@ -1,0 +1,30 @@
+[package]
+name = "radix-kv-scheduler"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Offline deterministic copy-on-write radix-tree KV-block scheduler and simulator"
+
+[lib]
+name = "radix_kv_scheduler"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rkv-sim"
+path = "src/main.rs"
+
+[features]
+default = []
+mutants = []
+mutant-d1 = []
+mutant-d2 = []
+mutant-d3 = []
+mutant-d4 = []
+mutant-d5 = []
+mutant-d6 = []
+mutant-d7 = []
+
+[dependencies]
+
+[dev-dependencies]
