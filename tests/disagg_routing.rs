@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use radix_kv_scheduler::{
-    ClusterRequest, DisaggCluster, DisaggConfig, ErrorCode, Policy, RoutingStrategy,
-    DECODE_TOKEN_BASE,
+    parse_jsonl_trace, replay_jsonl, ClusterRequest, DisaggCluster, DisaggConfig, ErrorCode,
+    Policy, ReplayOptions, ReplayOutcome, RoutingStrategy, DECODE_TOKEN_BASE, MAX_ACTIVE_SEQS,
 };
 
 fn default_disagg_config(
@@ -624,4 +624,87 @@ fn disagg_total_slot_footprint_cap_rejects_oversized_cluster_numerically() {
     assert_eq!(err.code, ErrorCode::ErrInvalidDisaggConfig);
     let err2 = DisaggCluster::new(cfg).err().expect("must fail closed");
     assert_eq!(err2.code, ErrorCode::ErrInvalidDisaggConfig);
+}
+
+#[test]
+fn disagg_replay_completes_over_4096_resident_decode_requests_with_backpressure() {
+    // Exact 614 KB trace shape: 4,700 requests (> MAX_ACTIVE_SEQS = 4,096) targeting a single
+    // decode worker (max_decode_batch = 1, max_decode_tokens = 8, decode_capacity = 36,000).
+    // Handoff admission must apply active-sequence backpressure instead of aborting with
+    // ERR_LIMIT_ACTIVE_SEQS while keeping every worker strictly within MAX_ACTIVE_SEQS.
+    let mut lines = Vec::with_capacity(4_701);
+    lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"disagg\",\"prefill_workers\":1,\"decode_workers\":1,\"prefill_capacity\":4000,\"decode_capacity\":36000,\"block_size\":1,\"chunk_token_budget\":1,\"max_decode_batch\":1}"
+            .to_string(),
+    );
+    for i in 0..4_700u32 {
+        lines.push(format!(
+            "{{\"type\":\"request\",\"request_id\":\"r{i}\",\"tenant_id\":\"t\",\"arrival_tick\":0,\"priority\":{},\"prompt_tokens\":[{}],\"max_decode_tokens\":8}}",
+            i % 8,
+            i + 1
+        ));
+    }
+    let trace = lines.join("\n") + "\n";
+    assert!(
+        trace.len() < 1_048_576,
+        "trace must stay within 1 MiB cap (len={})",
+        trace.len()
+    );
+
+    let parsed = parse_jsonl_trace(trace.as_bytes()).expect("parse 4700-request disagg trace");
+    let out = replay_jsonl(&parsed, &ReplayOptions::default()).expect("replay disagg trace");
+    assert_eq!(out.exit_code(), 0);
+    if let ReplayOutcome::Disagg(d) = out {
+        assert!(d.error.is_none(), "unexpected error: {:?}", d.error);
+        assert_eq!(d.stats.requests_submitted, 4_700);
+        assert_eq!(d.stats.requests_completed, 4_700);
+        assert_eq!(d.stats.decode_tokens_generated, 4_700 * 8);
+        assert!(
+            d.stats.handoff_oom_deferrals > 0,
+            "decode worker active-sequence backpressure must engage above MAX_ACTIVE_SEQS"
+        );
+    } else {
+        panic!("expected disagg replay outcome");
+    }
+}
+
+#[test]
+fn disagg_prefill_and_decode_workers_both_handle_active_sequence_saturation_cleanly() {
+    // 8,500 requests (> 2 * MAX_ACTIVE_SEQS = 8,192) with high prefill throughput
+    // (chunk_token_budget = 64) and slow decode (max_decode_batch = 1, max_decode_tokens = 1):
+    // saturates BOTH the decode worker (4,096 Decoding) AND the prefill worker (4,096
+    // Transferring) simultaneously, exercising both handoff and prefill active-sequence
+    // backpressure without aborting or deadlocking.
+    let cfg = DisaggConfig {
+        prefill_workers: 1,
+        decode_workers: 1,
+        prefill_capacity: 5_000,
+        decode_capacity: 10_000,
+        block_size: 1,
+        policy: Policy::PrefixLru,
+        chunk_token_budget: 64,
+        max_decode_batch: 1,
+        max_concurrent_prefills_per_worker: 8,
+        kv_transfer_base_ticks: 1,
+        kv_transfer_ticks_per_block: 0,
+        prefill_aging_interval: 4,
+        prefill_max_starvation_ticks: 16,
+        routing: RoutingStrategy::RoundRobin,
+    };
+    let mut cluster = DisaggCluster::new(cfg).expect("cluster");
+    let total_reqs: u32 = (MAX_ACTIVE_SEQS as u32) * 2 + 308;
+    for i in 0..total_reqs {
+        cluster
+            .submit(req(&format!("r{i}"), "t", 0, (i % 8) as u8, vec![i + 1], 1))
+            .unwrap();
+    }
+    let stats = cluster
+        .run_until_complete()
+        .expect("cluster must complete all requests under dual worker saturation");
+    assert_eq!(stats.requests_submitted, u64::from(total_reqs));
+    assert_eq!(stats.requests_completed, u64::from(total_reqs));
+    assert_eq!(stats.decode_tokens_generated, u64::from(total_reqs));
+    assert!(stats.handoff_oom_deferrals > 0);
+    assert!(stats.prefill_oom_deferrals > 0);
+    cluster.check_invariants().expect("inv");
 }

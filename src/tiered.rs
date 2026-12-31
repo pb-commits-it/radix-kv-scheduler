@@ -395,6 +395,7 @@ pub struct TieredKvCache {
     hbm: Scheduler,
     dram: ColdTier,
     nvme: ColdTier,
+    #[cfg(any(test, feature = "mutants"))]
     exclusive_orphan_guard_enabled: bool,
     stats: TieredStats,
 }
@@ -410,6 +411,7 @@ impl TieredKvCache {
             hbm,
             dram,
             nvme,
+            #[cfg(any(test, feature = "mutants"))]
             exclusive_orphan_guard_enabled: true,
             stats: TieredStats::default(),
         })
@@ -417,6 +419,8 @@ impl TieredKvCache {
 
     /// Enables or disables the Exclusive-mode duplicate-orphan presence guard (enabled by default;
     /// disabling is intended solely for negative-control invariant testing).
+    #[doc(hidden)]
+    #[cfg(feature = "mutants")]
     pub fn set_exclusive_orphan_guard_enabled(&mut self, enabled: bool) {
         self.exclusive_orphan_guard_enabled = enabled;
     }
@@ -638,8 +642,11 @@ impl TieredKvCache {
     }
 
     fn should_drop_exclusive_duplicate(&self, e: &EvictedBlock) -> bool {
-        self.exclusive_orphan_guard_enabled
-            && self.config.inclusion == TierInclusion::Exclusive
+        #[cfg(any(test, feature = "mutants"))]
+        if !self.exclusive_orphan_guard_enabled {
+            return false;
+        }
+        self.config.inclusion == TierInclusion::Exclusive
             && (self.hbm.contains_reachable_hash(e.chain_hash)
                 || self.dram.contains(&e.chain_hash)
                 || self.nvme.contains(&e.chain_hash))
@@ -834,5 +841,69 @@ impl TieredKvCache {
         }
 
         Ok(work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_exclusive_orphan_guard_trips_invariants_while_enabled_guard_holds() {
+        let cfg = TieredConfig {
+            hbm_capacity: 3,
+            block_size: 4,
+            hbm_policy: Policy::FlatLru,
+            dram_capacity: 4,
+            nvme_capacity: 4,
+            offload_policy: OffloadPolicy::DemoteOnEvict,
+            inclusion: TierInclusion::Exclusive,
+            cold_eviction: ColdTierEviction::Lru,
+            latency: TierLatencyModel::default(),
+        };
+        let cmds = [
+            Command::Admit {
+                seq_id: "s1".to_string(),
+                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Command::Release {
+                seq_id: "s1".to_string(),
+            },
+            Command::Admit {
+                seq_id: "s2".to_string(),
+                tokens: vec![10, 11, 12, 13],
+            },
+            Command::Release {
+                seq_id: "s2".to_string(),
+            },
+            Command::Admit {
+                seq_id: "s3".to_string(),
+                tokens: vec![20, 21, 22, 23],
+            },
+            Command::Release {
+                seq_id: "s3".to_string(),
+            },
+            Command::Admit {
+                seq_id: "s4".to_string(),
+                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+        ];
+
+        let mut disabled = TieredKvCache::new(cfg.clone()).expect("disabled");
+        disabled.exclusive_orphan_guard_enabled = false;
+        for cmd in &cmds {
+            disabled.apply(cmd, false).unwrap();
+        }
+        let inv_err = disabled
+            .check_invariants()
+            .expect_err("disabling Exclusive orphan guard must trip invariants");
+        assert_eq!(inv_err.code, ErrorCode::ErrInvariantViolation);
+
+        let mut enabled = TieredKvCache::new(cfg).expect("enabled");
+        for cmd in &cmds {
+            enabled.apply(cmd, false).unwrap();
+        }
+        assert!(enabled.stats().hbm_duplicate_orphan_drops >= 1);
+        enabled.check_invariants().expect("inv");
     }
 }

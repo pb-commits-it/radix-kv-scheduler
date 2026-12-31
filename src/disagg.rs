@@ -8,10 +8,12 @@
 //! O(1) idle event fast-forward, and exact integer TTFT/TPOT percentile statistics.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::error::{ErrorCode, InvariantError, SchedError};
-use crate::grammar::{is_valid_id, Command, MAX_BLOCK_SIZE, MAX_CAPACITY, MAX_TOKENS_PER_CMD};
+use crate::grammar::{
+    is_valid_id, Command, MAX_ACTIVE_SEQS, MAX_BLOCK_SIZE, MAX_CAPACITY, MAX_TOKENS_PER_CMD,
+};
 use crate::model::{Policy, TokenId};
 use crate::scheduler::{InvariantWork, Scheduler};
 use crate::tenant::{MAX_AGING_INTERVAL, MAX_PRIORITY, MAX_SIM_TICKS, MAX_STARVATION_TICKS};
@@ -395,10 +397,6 @@ impl RequestEntry {
             .checked_add(offset)
             .ok_or_else(|| overflow_err("synthetic decode token"))
     }
-
-    fn is_completed(&self) -> bool {
-        matches!(self.state, ReqState::Completed { .. })
-    }
 }
 
 fn nearest_rank_percentile(sorted: &[u64], pct: usize) -> u64 {
@@ -435,7 +433,18 @@ pub struct DisaggCluster {
     decode_oom_deferrals: u64,
     prefill_preemptions: u64,
     decode_preemptions: u64,
+    #[cfg(any(test, feature = "mutants"))]
     preemption_enabled: bool,
+    pending_arrivals: BTreeSet<(u64, u32, usize)>,
+    needs_routing: BTreeSet<(u64, u32, usize)>,
+    active_by_age: BTreeSet<(u64, u32, usize)>,
+    prefill_queue_by_worker: Vec<BTreeSet<usize>>,
+    prefilling_only_by_worker: Vec<BTreeSet<(ImportanceKey, usize)>>,
+    prefill_active_by_worker: Vec<BTreeSet<(ImportanceKey, usize)>>,
+    transferring: BTreeSet<(Reverse<ImportanceKey>, usize)>,
+    transferring_by_ready: BTreeSet<(u64, usize)>,
+    transferring_blocks_by_decode: Vec<u64>,
+    decoding_by_worker: Vec<BTreeSet<(ImportanceKey, usize)>>,
     ttft_samples: Vec<u64>,
     tpot_samples: Vec<u64>,
 }
@@ -443,16 +452,18 @@ pub struct DisaggCluster {
 impl DisaggCluster {
     pub fn new(config: DisaggConfig) -> Result<Self, SchedError> {
         config.validate()?;
-        let mut prefill_workers = Vec::with_capacity(config.prefill_workers);
-        for _ in 0..config.prefill_workers {
+        let num_prefill = config.prefill_workers;
+        let num_decode = config.decode_workers;
+        let mut prefill_workers = Vec::with_capacity(num_prefill);
+        for _ in 0..num_prefill {
             prefill_workers.push(Scheduler::new(
                 config.prefill_capacity,
                 config.block_size,
                 config.policy,
             )?);
         }
-        let mut decode_workers = Vec::with_capacity(config.decode_workers);
-        for _ in 0..config.decode_workers {
+        let mut decode_workers = Vec::with_capacity(num_decode);
+        for _ in 0..num_decode {
             decode_workers.push(Scheduler::new(
                 config.decode_capacity,
                 config.block_size,
@@ -482,7 +493,18 @@ impl DisaggCluster {
             decode_oom_deferrals: 0,
             prefill_preemptions: 0,
             decode_preemptions: 0,
+            #[cfg(any(test, feature = "mutants"))]
             preemption_enabled: true,
+            pending_arrivals: BTreeSet::new(),
+            needs_routing: BTreeSet::new(),
+            active_by_age: BTreeSet::new(),
+            prefill_queue_by_worker: vec![BTreeSet::new(); num_prefill],
+            prefilling_only_by_worker: vec![BTreeSet::new(); num_prefill],
+            prefill_active_by_worker: vec![BTreeSet::new(); num_prefill],
+            transferring: BTreeSet::new(),
+            transferring_by_ready: BTreeSet::new(),
+            transferring_blocks_by_decode: vec![0u64; num_decode],
+            decoding_by_worker: vec![BTreeSet::new(); num_decode],
             ttft_samples: Vec::new(),
             tpot_samples: Vec::new(),
         })
@@ -490,8 +512,112 @@ impl DisaggCluster {
 
     /// Enables or disables recompute preemption across prefill and decode workers (enabled by
     /// default; disabling is intended solely for negative-control deadlock testing).
+    #[doc(hidden)]
+    #[cfg(feature = "mutants")]
     pub fn set_preemption_enabled(&mut self, enabled: bool) {
         self.preemption_enabled = enabled;
+    }
+
+    fn is_preemption_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "mutants"))]
+        {
+            self.preemption_enabled
+        }
+        #[cfg(not(any(test, feature = "mutants")))]
+        {
+            true
+        }
+    }
+
+    fn set_request_state(&mut self, idx: usize, new_state: ReqState) {
+        let bs = self.config.block_size as usize;
+        let (age_key, imp, blocks) = {
+            let r = &self.requests[idx];
+            (
+                (r.arrival_tick, r.submit_seq, idx),
+                r.importance(),
+                r.active_tokens.len().div_ceil(bs) as u64,
+            )
+        };
+        let old_state = std::mem::replace(&mut self.requests[idx].state, new_state);
+
+        let was_active = !matches!(
+            old_state,
+            ReqState::PendingArrival | ReqState::Completed { .. }
+        );
+        match old_state {
+            ReqState::PendingArrival => {
+                self.pending_arrivals.remove(&age_key);
+            }
+            ReqState::NeedsRouting => {
+                self.needs_routing.remove(&age_key);
+            }
+            ReqState::QueuedPrefill { worker, .. } => {
+                self.prefill_queue_by_worker[worker].remove(&idx);
+            }
+            ReqState::Prefilling { worker, .. } => {
+                self.prefill_queue_by_worker[worker].remove(&idx);
+                self.prefilling_only_by_worker[worker].remove(&(imp, idx));
+                self.prefill_active_by_worker[worker].remove(&(imp, idx));
+            }
+            ReqState::Transferring {
+                src_prefill_worker,
+                dst_decode_worker,
+                ready_tick,
+            } => {
+                self.prefill_active_by_worker[src_prefill_worker].remove(&(imp, idx));
+                self.transferring.remove(&(Reverse(imp), idx));
+                self.transferring_by_ready.remove(&(ready_tick, idx));
+                self.transferring_blocks_by_decode[dst_decode_worker] =
+                    self.transferring_blocks_by_decode[dst_decode_worker].saturating_sub(blocks);
+            }
+            ReqState::Decoding { worker, .. } => {
+                self.decoding_by_worker[worker].remove(&(imp, idx));
+            }
+            ReqState::Completed { .. } => {}
+        }
+
+        let is_active = !matches!(
+            self.requests[idx].state,
+            ReqState::PendingArrival | ReqState::Completed { .. }
+        );
+        match self.requests[idx].state {
+            ReqState::PendingArrival => {
+                self.pending_arrivals.insert(age_key);
+            }
+            ReqState::NeedsRouting => {
+                self.needs_routing.insert(age_key);
+            }
+            ReqState::QueuedPrefill { worker, .. } => {
+                self.prefill_queue_by_worker[worker].insert(idx);
+            }
+            ReqState::Prefilling { worker, .. } => {
+                self.prefill_queue_by_worker[worker].insert(idx);
+                self.prefilling_only_by_worker[worker].insert((imp, idx));
+                self.prefill_active_by_worker[worker].insert((imp, idx));
+            }
+            ReqState::Transferring {
+                src_prefill_worker,
+                dst_decode_worker,
+                ready_tick,
+            } => {
+                self.prefill_active_by_worker[src_prefill_worker].insert((imp, idx));
+                self.transferring.insert((Reverse(imp), idx));
+                self.transferring_by_ready.insert((ready_tick, idx));
+                self.transferring_blocks_by_decode[dst_decode_worker] =
+                    self.transferring_blocks_by_decode[dst_decode_worker].saturating_add(blocks);
+            }
+            ReqState::Decoding { worker, .. } => {
+                self.decoding_by_worker[worker].insert((imp, idx));
+            }
+            ReqState::Completed { .. } => {}
+        }
+
+        if was_active && !is_active {
+            self.active_by_age.remove(&age_key);
+        } else if !was_active && is_active {
+            self.active_by_age.insert(age_key);
+        }
     }
 
     pub fn config(&self) -> &DisaggConfig {
@@ -628,6 +754,8 @@ impl DisaggCluster {
 
         let submit_seq =
             u32::try_from(self.requests.len()).map_err(|_| overflow_err("request submit_seq"))?;
+        let req_idx = self.requests.len();
+        let arrival_tick = req.arrival_tick;
         let prompt_len = req.prompt_tokens.len();
         self.request_ids.insert(req.request_id.clone());
         self.total_decode_tokens_submitted = next_total_decode;
@@ -635,7 +763,7 @@ impl DisaggCluster {
             request_id: req.request_id,
             tenant_id: req.tenant_id,
             submit_seq,
-            arrival_tick: req.arrival_tick,
+            arrival_tick,
             priority: req.priority,
             prompt_len,
             active_tokens: req.prompt_tokens,
@@ -647,6 +775,8 @@ impl DisaggCluster {
             decode_stalls: 0,
             preemptions: 0,
         });
+        self.pending_arrivals
+            .insert((arrival_tick, submit_seq, req_idx));
         Ok(())
     }
 
@@ -715,95 +845,81 @@ impl DisaggCluster {
     }
 
     fn is_cluster_idle_at_current_tick(&self) -> bool {
-        for r in &self.requests {
-            match r.state {
-                ReqState::Completed { .. } => {}
-                ReqState::PendingArrival => {
-                    if r.arrival_tick <= self.current_tick {
-                        return false;
-                    }
-                }
-                ReqState::Transferring { ready_tick, .. } => {
-                    if ready_tick <= self.current_tick {
-                        return false;
-                    }
-                }
-                ReqState::NeedsRouting
-                | ReqState::QueuedPrefill { .. }
-                | ReqState::Prefilling { .. }
-                | ReqState::Decoding { .. } => {
-                    return false;
-                }
-            }
+        if self
+            .pending_arrivals
+            .first()
+            .is_some_and(|&(arr, _, _)| arr <= self.current_tick)
+        {
+            return false;
+        }
+        if !self.needs_routing.is_empty() {
+            return false;
+        }
+        if self.prefill_queue_by_worker.iter().any(|q| !q.is_empty()) {
+            return false;
+        }
+        if self.decoding_by_worker.iter().any(|d| !d.is_empty()) {
+            return false;
+        }
+        if self
+            .transferring_by_ready
+            .first()
+            .is_some_and(|&(rt, _)| rt <= self.current_tick)
+        {
+            return false;
         }
         true
     }
 
     fn next_pending_event_tick(&self) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        for r in &self.requests {
-            let cand = match r.state {
-                ReqState::PendingArrival => Some(r.arrival_tick),
-                ReqState::Transferring { ready_tick, .. } => Some(ready_tick),
-                _ => None,
-            };
-            if let Some(t) = cand {
-                best = Some(best.map_or(t, |b| b.min(t)));
-            }
+        let next_arrival = self.pending_arrivals.first().map(|&(arr, _, _)| arr);
+        let next_transfer = self.transferring_by_ready.first().map(|&(rt, _)| rt);
+        match (next_arrival, next_transfer) {
+            (Some(a), Some(t)) => Some(a.min(t)),
+            (Some(a), None) => Some(a),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
         }
-        best
     }
 
     /// Returns the index of `r*`, the unique incomplete request across the cluster with
     /// global minimum `(arrival_tick, submit_seq)` (unconditionally immune from preemption).
     fn global_oldest_incomplete(&self) -> Option<usize> {
-        self.requests
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.is_completed() && !matches!(r.state, ReqState::PendingArrival))
-            .min_by_key(|(_, r)| (r.arrival_tick, r.submit_seq))
-            .map(|(idx, _)| idx)
+        self.active_by_age.first().map(|&(_, _, idx)| idx)
     }
 
     fn compute_prefill_worker_loads(&self) -> Vec<u64> {
         let mut loads = vec![0u64; self.prefill_workers.len()];
-        for r in &self.requests {
-            match r.state {
-                ReqState::QueuedPrefill { worker, .. } => {
-                    loads[worker] = loads[worker].saturating_add(r.active_tokens.len() as u64);
+        for (w, queue) in self.prefill_queue_by_worker.iter().enumerate() {
+            for &idx in queue {
+                let r = &self.requests[idx];
+                match r.state {
+                    ReqState::QueuedPrefill { .. } => {
+                        loads[w] = loads[w].saturating_add(r.active_tokens.len() as u64);
+                    }
+                    ReqState::Prefilling {
+                        prefilled_tokens, ..
+                    } => {
+                        loads[w] = loads[w].saturating_add(
+                            r.active_tokens.len().saturating_sub(prefilled_tokens) as u64,
+                        );
+                    }
+                    _ => {}
                 }
-                ReqState::Prefilling {
-                    worker,
-                    prefilled_tokens,
-                    ..
-                } => {
-                    loads[worker] = loads[worker].saturating_add(
-                        r.active_tokens.len().saturating_sub(prefilled_tokens) as u64,
-                    );
-                }
-                _ => {}
             }
         }
         loads
     }
 
     fn compute_decode_worker_loads(&self) -> Vec<u64> {
-        let bs = self.config.block_size as usize;
-        let mut loads: Vec<u64> = self
-            .decode_workers
+        self.decode_workers
             .iter()
-            .map(|w| u64::from(w.pinned_block_count()))
-            .collect();
-        for r in &self.requests {
-            if let ReqState::Transferring {
-                dst_decode_worker, ..
-            } = r.state
-            {
-                let blocks = r.active_tokens.len().div_ceil(bs) as u64;
-                loads[dst_decode_worker] = loads[dst_decode_worker].saturating_add(blocks);
-            }
-        }
-        loads
+            .enumerate()
+            .map(|(d, w)| {
+                u64::from(w.pinned_block_count())
+                    .saturating_add(self.transferring_blocks_by_decode[d])
+            })
+            .collect()
     }
 
     fn select_prefill_worker(&mut self, tokens: &[TokenId], loads: &[u64]) -> usize {
@@ -846,25 +962,30 @@ impl DisaggCluster {
     }
 
     fn select_decode_worker(&self) -> usize {
+        if self.decode_workers.len() == 1 {
+            return 0;
+        }
         let loads = self.compute_decode_worker_loads();
         (0..loads.len()).min_by_key(|&d| (loads[d], d)).unwrap_or(0)
     }
 
     fn step_a_route_arrivals(&mut self, tick: u64) -> Result<(), SchedError> {
-        let mut to_route: Vec<(u64, u32, usize)> = Vec::new();
-        for (idx, r) in self.requests.iter().enumerate() {
-            match r.state {
-                ReqState::PendingArrival if r.arrival_tick <= tick => {
-                    to_route.push((r.arrival_tick, r.submit_seq, idx));
-                }
-                ReqState::NeedsRouting => {
-                    to_route.push((r.arrival_tick, r.submit_seq, idx));
-                }
-                _ => {}
-            }
-        }
-        if to_route.is_empty() {
+        let has_arrivals = self
+            .pending_arrivals
+            .first()
+            .is_some_and(|&(arr, _, _)| arr <= tick);
+        if !has_arrivals && self.needs_routing.is_empty() {
             return Ok(());
+        }
+        let mut to_route: Vec<(u64, u32, usize)> = Vec::new();
+        for &(arr, seq, idx) in &self.pending_arrivals {
+            if arr > tick {
+                break;
+            }
+            to_route.push((arr, seq, idx));
+        }
+        for &(arr, seq, idx) in &self.needs_routing {
+            to_route.push((arr, seq, idx));
         }
         to_route.sort();
 
@@ -873,10 +994,13 @@ impl DisaggCluster {
             let tokens = self.requests[idx].active_tokens.clone();
             let worker = self.select_prefill_worker(&tokens, &loads);
             loads[worker] = loads[worker].saturating_add(tokens.len() as u64);
-            self.requests[idx].state = ReqState::QueuedPrefill {
-                worker,
-                enqueued_prefill_tick: tick,
-            };
+            self.set_request_state(
+                idx,
+                ReqState::QueuedPrefill {
+                    worker,
+                    enqueued_prefill_tick: tick,
+                },
+            );
         }
         Ok(())
     }
@@ -884,25 +1008,32 @@ impl DisaggCluster {
     /// Step B: Handoff ready transfers from prefill worker `p` to decode worker `d` (or fallback
     /// `d'` in lowest-load order).
     ///
-    /// Note on fallback re-selection: when target decode worker `d` refuses admission on OOM and
-    /// an alternate ready decode worker `d'` accepts immediately, the transfer uses the already
-    /// elapsed transfer window without charging a second transfer delay while recording the exact
-    /// missing delta blocks transferred to `d'` in `kv_blocks_transferred`.
+    /// Note on fallback re-selection: when target decode worker `d` refuses admission on OOM or
+    /// active-sequence backpressure and an alternate ready decode worker `d'` accepts immediately,
+    /// the transfer uses the already elapsed transfer window without charging a second transfer
+    /// delay while recording the exact missing delta blocks transferred to `d'` in
+    /// `kv_blocks_transferred`.
     fn step_b_handoffs(&mut self, tick: u64) -> Result<(), SchedError> {
-        let mut ready: Vec<(Reverse<ImportanceKey>, usize)> = Vec::new();
-        for (idx, r) in self.requests.iter().enumerate() {
-            if let ReqState::Transferring { ready_tick, .. } = r.state {
-                if ready_tick <= tick {
-                    ready.push((Reverse(r.importance()), idx));
-                }
-            }
+        if self
+            .transferring_by_ready
+            .first()
+            .is_none_or(|&(rt, _)| rt > tick)
+        {
+            return Ok(());
         }
-        ready.sort();
+        let ready: Vec<usize> = self
+            .transferring
+            .iter()
+            .filter_map(|&(_, idx)| match self.requests[idx].state {
+                ReqState::Transferring { ready_tick, .. } if ready_tick <= tick => Some(idx),
+                _ => None,
+            })
+            .collect();
 
         let r_star = self.global_oldest_incomplete();
         let bs = self.config.block_size as usize;
 
-        for (_, idx) in ready {
+        for idx in ready {
             let (src_p, dst_d) = match self.requests[idx].state {
                 ReqState::Transferring {
                     src_prefill_worker,
@@ -916,9 +1047,12 @@ impl DisaggCluster {
                 let req_id = self.requests[idx].request_id.clone();
                 self.prefill_workers[src_p].apply(&Command::Release { seq_id: req_id }, false)?;
                 self.record_first_ttft(idx, tick)?;
-                self.requests[idx].state = ReqState::Completed {
-                    completed_tick: tick,
-                };
+                self.set_request_state(
+                    idx,
+                    ReqState::Completed {
+                        completed_tick: tick,
+                    },
+                );
                 self.requests_completed = self
                     .requests_completed
                     .checked_add(1)
@@ -926,44 +1060,29 @@ impl DisaggCluster {
                 continue;
             }
 
-            let req_id = self.requests[idx].request_id.clone();
-            let active_tokens = self.requests[idx].active_tokens.clone();
-            let total_blocks = active_tokens.len().div_ceil(bs) as u32;
+            let total_blocks = self.requests[idx].active_tokens.len().div_ceil(bs) as u32;
 
             // 1. Try primary target decode worker `dst_d`.
-            if self.try_commit_handoff(
-                idx,
-                src_p,
-                dst_d,
-                &req_id,
-                &active_tokens,
-                total_blocks,
-                tick,
-                false,
-            )? {
+            if self.try_commit_handoff(idx, src_p, dst_d, total_blocks, tick, false)? {
                 continue;
             }
 
             // 2. Try alternate decode workers `d' != dst_d` in lowest-load order.
-            let decode_loads = self.compute_decode_worker_loads();
-            let mut alternates: Vec<(u64, usize)> = (0..self.decode_workers.len())
-                .filter(|&d| d != dst_d)
-                .map(|d| (decode_loads[d], d))
-                .collect();
-            alternates.sort();
+            let mut alternates: Vec<(u64, usize)> = if self.decode_workers.len() > 1 {
+                let decode_loads = self.compute_decode_worker_loads();
+                let mut alts: Vec<(u64, usize)> = (0..self.decode_workers.len())
+                    .filter(|&d| d != dst_d)
+                    .map(|d| (decode_loads[d], d))
+                    .collect();
+                alts.sort();
+                alts
+            } else {
+                Vec::new()
+            };
 
             let mut committed = false;
-            for (_, alt_d) in &alternates {
-                if self.try_commit_handoff(
-                    idx,
-                    src_p,
-                    *alt_d,
-                    &req_id,
-                    &active_tokens,
-                    total_blocks,
-                    tick,
-                    true,
-                )? {
+            for &(_, alt_d) in &alternates {
+                if self.try_commit_handoff(idx, src_p, alt_d, total_blocks, tick, true)? {
                     committed = true;
                     break;
                 }
@@ -980,7 +1099,7 @@ impl DisaggCluster {
 
             let mut candidate_workers = Vec::with_capacity(self.decode_workers.len());
             candidate_workers.push(dst_d);
-            for (_, alt_d) in alternates {
+            for (_, alt_d) in alternates.drain(..) {
                 candidate_workers.push(alt_d);
             }
 
@@ -992,16 +1111,7 @@ impl DisaggCluster {
                         break;
                     };
                     self.preempt_decode_victim(w, victim_idx)?;
-                    if self.try_commit_handoff(
-                        idx,
-                        src_p,
-                        w,
-                        &req_id,
-                        &active_tokens,
-                        total_blocks,
-                        tick,
-                        is_reselect,
-                    )? {
+                    if self.try_commit_handoff(idx, src_p, w, total_blocks, tick, is_reselect)? {
                         committed = true;
                         break;
                     }
@@ -1014,24 +1124,29 @@ impl DisaggCluster {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_commit_handoff(
         &mut self,
         idx: usize,
         src_p: usize,
         dst_d: usize,
-        req_id: &str,
-        active_tokens: &[TokenId],
         total_blocks: u32,
         tick: u64,
         is_reselect: bool,
     ) -> Result<bool, SchedError> {
-        let hits = self.decode_workers[dst_d].probe_prefix_hit_blocks(active_tokens);
+        // Treat per-worker active-sequence saturation as admission backpressure (never aborting
+        // with ERR_LIMIT_ACTIVE_SEQS).
+        if self.decode_workers[dst_d].active_seq_count() >= MAX_ACTIVE_SEQS {
+            return Ok(false);
+        }
+        let hits =
+            self.decode_workers[dst_d].probe_prefix_hit_blocks(&self.requests[idx].active_tokens);
         let delta_blocks = total_blocks.saturating_sub(hits);
+        let req_id = self.requests[idx].request_id.clone();
+        let active_tokens = self.requests[idx].active_tokens.clone();
         let outcome = self.decode_workers[dst_d].apply(
             &Command::Admit {
-                seq_id: req_id.to_string(),
-                tokens: active_tokens.to_vec(),
+                seq_id: req_id.clone(),
+                tokens: active_tokens,
             },
             true,
         )?;
@@ -1040,12 +1155,7 @@ impl DisaggCluster {
         }
 
         // Release handle on source prefill worker (sealed prefix stays cached in p's trie).
-        self.prefill_workers[src_p].apply(
-            &Command::Release {
-                seq_id: req_id.to_string(),
-            },
-            false,
-        )?;
+        self.prefill_workers[src_p].apply(&Command::Release { seq_id: req_id }, false)?;
 
         self.kv_blocks_transferred = self
             .kv_blocks_transferred
@@ -1064,11 +1174,27 @@ impl DisaggCluster {
         let next_decode_tick = tick
             .checked_add(1)
             .ok_or_else(|| overflow_err("ready_for_decode_tick"))?;
-        self.requests[idx].state = ReqState::Decoding {
-            worker: dst_d,
-            ready_for_decode_tick: next_decode_tick,
-        };
+        self.set_request_state(
+            idx,
+            ReqState::Decoding {
+                worker: dst_d,
+                ready_for_decode_tick: next_decode_tick,
+            },
+        );
         Ok(true)
+    }
+
+    fn try_prefill_apply(
+        &mut self,
+        p: usize,
+        is_new_prefill: bool,
+        cmd: &Command,
+    ) -> Result<bool, SchedError> {
+        if is_new_prefill && self.prefill_workers[p].active_seq_count() >= MAX_ACTIVE_SEQS {
+            return Ok(false);
+        }
+        let outcome = self.prefill_workers[p].apply(cmd, true)?;
+        Ok(outcome.committed)
     }
 
     fn record_first_ttft(&mut self, idx: usize, tick: u64) -> Result<(), SchedError> {
@@ -1087,42 +1213,33 @@ impl DisaggCluster {
         let num_prefill = self.prefill_workers.len();
         let bs = self.config.block_size as usize;
 
-        // Bucket prefill candidates across workers in a single O(R) pass.
-        let mut per_worker_candidates: Vec<Vec<(PrefillRankKey, usize)>> =
-            vec![Vec::new(); num_prefill];
-        let mut per_worker_active: Vec<usize> = vec![0usize; num_prefill];
-
-        for (idx, r) in self.requests.iter().enumerate() {
-            match r.state {
-                ReqState::QueuedPrefill {
-                    worker,
-                    enqueued_prefill_tick,
-                } => {
-                    let key = self.prefill_rank_key(r, enqueued_prefill_tick, tick)?;
-                    per_worker_candidates[worker].push((key, idx));
-                }
-                ReqState::Prefilling {
-                    worker,
-                    enqueued_prefill_tick,
-                    ..
-                } => {
-                    per_worker_active[worker] += 1;
-                    let key = self.prefill_rank_key(r, enqueued_prefill_tick, tick)?;
-                    per_worker_candidates[worker].push((key, idx));
-                }
-                _ => {}
-            }
-        }
-
-        for (p, mut candidates) in per_worker_candidates.into_iter().enumerate() {
-            if candidates.is_empty() {
+        for p in 0..num_prefill {
+            if self.prefill_queue_by_worker[p].is_empty() {
                 continue;
             }
-            candidates.sort();
+            let mut candidates: Vec<Reverse<(PrefillRankKey, usize)>> =
+                Vec::with_capacity(self.prefill_queue_by_worker[p].len());
+            for &idx in &self.prefill_queue_by_worker[p] {
+                let r = &self.requests[idx];
+                let enq_tick = match r.state {
+                    ReqState::QueuedPrefill {
+                        enqueued_prefill_tick,
+                        ..
+                    }
+                    | ReqState::Prefilling {
+                        enqueued_prefill_tick,
+                        ..
+                    } => enqueued_prefill_tick,
+                    _ => continue,
+                };
+                let key = self.prefill_rank_key(r, enq_tick, tick)?;
+                candidates.push(Reverse((key, idx)));
+            }
+            let mut heap = BinaryHeap::from(candidates);
             let mut remaining_budget = self.config.chunk_token_budget;
-            let mut active_prefills = per_worker_active[p];
+            let mut active_prefills = self.prefilling_only_by_worker[p].len();
 
-            for (_, idx) in candidates {
+            while let Some(Reverse((_, idx))) = heap.pop() {
                 if remaining_budget == 0 {
                     break;
                 }
@@ -1156,6 +1273,17 @@ impl DisaggCluster {
                     _ => continue,
                 };
 
+                if is_new_prefill
+                    && self.prefill_workers[p].active_seq_count() >= MAX_ACTIVE_SEQS
+                    && self.select_prefill_victim(p, idx, r_star).is_none()
+                {
+                    self.prefill_oom_deferrals = self
+                        .prefill_oom_deferrals
+                        .checked_add(1)
+                        .ok_or_else(|| overflow_err("prefill_oom_deferrals"))?;
+                    continue;
+                }
+
                 let total_len = self.requests[idx].active_tokens.len();
                 let take = (total_len - start_offset).min(remaining_budget as usize);
                 let chunk =
@@ -1175,9 +1303,9 @@ impl DisaggCluster {
 
                 let prev_hits = self.prefill_workers[p].stats().block_hits;
                 let prev_misses = self.prefill_workers[p].stats().block_misses;
-                let mut outcome = self.prefill_workers[p].apply(&cmd, true)?;
+                let mut committed = self.try_prefill_apply(p, is_new_prefill, &cmd)?;
 
-                if !outcome.committed {
+                if !committed {
                     self.prefill_oom_deferrals = self
                         .prefill_oom_deferrals
                         .checked_add(1)
@@ -1194,14 +1322,14 @@ impl DisaggCluster {
                         if was_prefilling {
                             active_prefills = active_prefills.saturating_sub(1);
                         }
-                        outcome = self.prefill_workers[p].apply(&cmd, true)?;
-                        if outcome.committed {
+                        committed = self.try_prefill_apply(p, is_new_prefill, &cmd)?;
+                        if committed {
                             break;
                         }
                     }
                 }
 
-                if !outcome.committed {
+                if !committed {
                     continue;
                 }
 
@@ -1242,11 +1370,23 @@ impl DisaggCluster {
                         .checked_add(self.config.kv_transfer_base_ticks)
                         .and_then(|v| v.checked_add(transfer_var))
                         .ok_or_else(|| overflow_err("transfer ready_tick"))?;
-                    self.requests[idx].state = ReqState::Transferring {
-                        src_prefill_worker: p,
-                        dst_decode_worker: dst_d,
-                        ready_tick,
-                    };
+                    self.set_request_state(
+                        idx,
+                        ReqState::Transferring {
+                            src_prefill_worker: p,
+                            dst_decode_worker: dst_d,
+                            ready_tick,
+                        },
+                    );
+                } else if is_new_prefill {
+                    self.set_request_state(
+                        idx,
+                        ReqState::Prefilling {
+                            worker: p,
+                            enqueued_prefill_tick: enq_tick,
+                            prefilled_tokens: new_offset,
+                        },
+                    );
                 } else {
                     self.requests[idx].state = ReqState::Prefilling {
                         worker: p,
@@ -1291,36 +1431,44 @@ impl DisaggCluster {
         let r_star = self.global_oldest_incomplete();
         let num_decode = self.decode_workers.len();
 
-        // Bucket ready decoding requests across decode workers in a single O(R) pass.
-        let mut per_worker_active: Vec<Vec<(Reverse<ImportanceKey>, usize)>> =
-            vec![Vec::new(); num_decode];
-        for (idx, r) in self.requests.iter().enumerate() {
-            if let ReqState::Decoding {
-                worker,
-                ready_for_decode_tick,
-            } = r.state
-            {
-                if ready_for_decode_tick <= tick {
-                    per_worker_active[worker].push((Reverse(r.importance()), idx));
-                }
-            }
-        }
-
-        for (d, mut active) in per_worker_active.into_iter().enumerate() {
-            if active.is_empty() {
+        for d in 0..num_decode {
+            if self.decoding_by_worker[d].is_empty() {
                 continue;
             }
-            active.sort();
-
-            // Select up to max_decode_batch requests; if r* is ready on this worker beyond the
-            // batch cutoff, guarantee r* a slot so the oldest request never batch-starves.
-            let mut batch: Vec<usize> = active
-                .iter()
-                .take(self.config.max_decode_batch)
-                .map(|&(_, idx)| idx)
-                .collect();
+            // Select up to max_decode_batch highest-importance ready requests in O(max_decode_batch);
+            // if r* is ready on this worker beyond the batch cutoff, guarantee r* a slot so the
+            // oldest request never batch-starves.
+            let mut batch: Vec<usize> = Vec::with_capacity(
+                self.config
+                    .max_decode_batch
+                    .min(self.decoding_by_worker[d].len()),
+            );
+            for &(_, idx) in self.decoding_by_worker[d].iter().rev() {
+                if let ReqState::Decoding {
+                    ready_for_decode_tick,
+                    ..
+                } = self.requests[idx].state
+                {
+                    if ready_for_decode_tick <= tick {
+                        batch.push(idx);
+                        if batch.len() == self.config.max_decode_batch {
+                            break;
+                        }
+                    }
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
             if let Some(star) = r_star {
-                if active.iter().any(|&(_, idx)| idx == star) && !batch.contains(&star) {
+                let star_ready_on_d = matches!(
+                    self.requests[star].state,
+                    ReqState::Decoding {
+                        worker,
+                        ready_for_decode_tick,
+                    } if worker == d && ready_for_decode_tick <= tick
+                );
+                if star_ready_on_d && !batch.contains(&star) {
                     if let Some(last) = batch.last_mut() {
                         *last = star;
                     }
@@ -1386,9 +1534,12 @@ impl DisaggCluster {
 
                 if self.requests[idx].decoded_tokens == self.requests[idx].max_decode_tokens {
                     self.decode_workers[d].apply(&Command::Release { seq_id: req_id }, false)?;
-                    self.requests[idx].state = ReqState::Completed {
-                        completed_tick: tick,
-                    };
+                    self.set_request_state(
+                        idx,
+                        ReqState::Completed {
+                            completed_tick: tick,
+                        },
+                    );
                     self.requests_completed = self
                         .requests_completed
                         .checked_add(1)
@@ -1397,6 +1548,31 @@ impl DisaggCluster {
             }
         }
         Ok(())
+    }
+
+    fn select_min_victim_from_set(
+        &self,
+        candidates: &BTreeSet<(ImportanceKey, usize)>,
+        requester_idx: usize,
+        r_star: Option<usize>,
+    ) -> Option<usize> {
+        if !self.is_preemption_enabled() {
+            return None;
+        }
+        let req_imp = self.requests[requester_idx].importance();
+        let requester_is_star = r_star == Some(requester_idx);
+
+        for &(imp, v_idx) in candidates {
+            if v_idx == requester_idx || r_star == Some(v_idx) {
+                continue;
+            }
+            if requester_is_star || imp < req_imp {
+                return Some(v_idx);
+            }
+            // Candidates are ordered ascending by ImportanceKey, so no later entry has smaller key.
+            return None;
+        }
+        None
     }
 
     /// Unified preemption victim selector on decode worker `d`:
@@ -1408,23 +1584,7 @@ impl DisaggCluster {
         requester_idx: usize,
         r_star: Option<usize>,
     ) -> Option<usize> {
-        if !self.preemption_enabled {
-            return None;
-        }
-        let req_imp = self.requests[requester_idx].importance();
-        let requester_is_star = r_star == Some(requester_idx);
-
-        self.requests
-            .iter()
-            .enumerate()
-            .filter(|&(v_idx, v)| {
-                v_idx != requester_idx
-                    && r_star != Some(v_idx)
-                    && matches!(v.state, ReqState::Decoding { worker: w, .. } if w == worker)
-                    && (requester_is_star || v.importance() < req_imp)
-            })
-            .min_by_key(|(_, v)| v.importance())
-            .map(|(v_idx, _)| v_idx)
+        self.select_min_victim_from_set(&self.decoding_by_worker[worker], requester_idx, r_star)
     }
 
     fn select_active_prefilling_victim(
@@ -1433,23 +1593,11 @@ impl DisaggCluster {
         requester_idx: usize,
         r_star: Option<usize>,
     ) -> Option<usize> {
-        if !self.preemption_enabled {
-            return None;
-        }
-        let req_imp = self.requests[requester_idx].importance();
-        let requester_is_star = r_star == Some(requester_idx);
-
-        self.requests
-            .iter()
-            .enumerate()
-            .filter(|&(v_idx, v)| {
-                v_idx != requester_idx
-                    && r_star != Some(v_idx)
-                    && matches!(v.state, ReqState::Prefilling { worker: w, .. } if w == worker)
-                    && (requester_is_star || v.importance() < req_imp)
-            })
-            .min_by_key(|(_, v)| v.importance())
-            .map(|(v_idx, _)| v_idx)
+        self.select_min_victim_from_set(
+            &self.prefilling_only_by_worker[worker],
+            requester_idx,
+            r_star,
+        )
     }
 
     /// Unified preemption victim selector on prefill worker `p`:
@@ -1462,31 +1610,11 @@ impl DisaggCluster {
         requester_idx: usize,
         r_star: Option<usize>,
     ) -> Option<usize> {
-        if !self.preemption_enabled {
-            return None;
-        }
-        let req_imp = self.requests[requester_idx].importance();
-        let requester_is_star = r_star == Some(requester_idx);
-
-        self.requests
-            .iter()
-            .enumerate()
-            .filter(|&(v_idx, v)| {
-                let holds_on_p = matches!(
-                    v.state,
-                    ReqState::Prefilling { worker: w, .. }
-                        | ReqState::Transferring {
-                            src_prefill_worker: w,
-                            ..
-                        } if w == worker
-                );
-                v_idx != requester_idx
-                    && r_star != Some(v_idx)
-                    && holds_on_p
-                    && (requester_is_star || v.importance() < req_imp)
-            })
-            .min_by_key(|(_, v)| v.importance())
-            .map(|(v_idx, _)| v_idx)
+        self.select_min_victim_from_set(
+            &self.prefill_active_by_worker[worker],
+            requester_idx,
+            r_star,
+        )
     }
 
     fn preempt_decode_victim(
@@ -1496,7 +1624,7 @@ impl DisaggCluster {
     ) -> Result<(), SchedError> {
         let victim_id = self.requests[victim_idx].request_id.clone();
         self.decode_workers[worker].apply(&Command::Release { seq_id: victim_id }, false)?;
-        self.requests[victim_idx].state = ReqState::NeedsRouting;
+        self.set_request_state(victim_idx, ReqState::NeedsRouting);
         self.requests[victim_idx].preemptions = self.requests[victim_idx]
             .preemptions
             .checked_add(1)
@@ -1515,7 +1643,7 @@ impl DisaggCluster {
     ) -> Result<(), SchedError> {
         let victim_id = self.requests[victim_idx].request_id.clone();
         self.prefill_workers[worker].apply(&Command::Release { seq_id: victim_id }, false)?;
-        self.requests[victim_idx].state = ReqState::NeedsRouting;
+        self.set_request_state(victim_idx, ReqState::NeedsRouting);
         self.requests[victim_idx].preemptions = self.requests[victim_idx]
             .preemptions
             .checked_add(1)
@@ -1638,9 +1766,24 @@ impl DisaggCluster {
 
         let mut expected_prefill: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         let mut expected_decode: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut expected_pending: BTreeSet<(u64, u32, usize)> = BTreeSet::new();
+        let mut expected_needs_routing: BTreeSet<(u64, u32, usize)> = BTreeSet::new();
+        let mut expected_active_by_age: BTreeSet<(u64, u32, usize)> = BTreeSet::new();
+        let mut expected_prefill_queue: Vec<BTreeSet<usize>> =
+            vec![BTreeSet::new(); self.prefill_workers.len()];
+        let mut expected_prefilling_only: Vec<BTreeSet<(ImportanceKey, usize)>> =
+            vec![BTreeSet::new(); self.prefill_workers.len()];
+        let mut expected_prefill_active: Vec<BTreeSet<(ImportanceKey, usize)>> =
+            vec![BTreeSet::new(); self.prefill_workers.len()];
+        let mut expected_transferring: BTreeSet<(Reverse<ImportanceKey>, usize)> = BTreeSet::new();
+        let mut expected_transferring_by_ready: BTreeSet<(u64, usize)> = BTreeSet::new();
+        let mut expected_transferring_blocks: Vec<u64> = vec![0u64; self.decode_workers.len()];
+        let mut expected_decoding_idx: Vec<BTreeSet<(ImportanceKey, usize)>> =
+            vec![BTreeSet::new(); self.decode_workers.len()];
         let mut completed_count: u64 = 0;
+        let bs = self.config.block_size as usize;
 
-        for r in &self.requests {
+        for (idx, r) in self.requests.iter().enumerate() {
             if r.decoded_tokens > r.max_decode_tokens {
                 return Err(InvariantError::new(
                     "request decoded_tokens exceeds max_decode_tokens",
@@ -1651,12 +1794,22 @@ impl DisaggCluster {
                     "request active_tokens length mismatch against prompt_len + decoded_tokens",
                 ));
             }
+            let age_key = (r.arrival_tick, r.submit_seq, idx);
+            let imp = r.importance();
             match r.state {
-                ReqState::PendingArrival | ReqState::NeedsRouting => {}
+                ReqState::PendingArrival => {
+                    expected_pending.insert(age_key);
+                }
+                ReqState::NeedsRouting => {
+                    expected_needs_routing.insert(age_key);
+                    expected_active_by_age.insert(age_key);
+                }
                 ReqState::QueuedPrefill { worker, .. } => {
                     if worker >= self.prefill_workers.len() {
                         return Err(InvariantError::new("invalid queued prefill worker index"));
                     }
+                    expected_active_by_age.insert(age_key);
+                    expected_prefill_queue[worker].insert(idx);
                 }
                 ReqState::Prefilling {
                     worker,
@@ -1669,6 +1822,10 @@ impl DisaggCluster {
                     {
                         return Err(InvariantError::new("invalid Prefilling state"));
                     }
+                    expected_active_by_age.insert(age_key);
+                    expected_prefill_queue[worker].insert(idx);
+                    expected_prefilling_only[worker].insert((imp, idx));
+                    expected_prefill_active[worker].insert((imp, idx));
                     expected_prefill
                         .entry(worker)
                         .or_default()
@@ -1677,13 +1834,20 @@ impl DisaggCluster {
                 ReqState::Transferring {
                     src_prefill_worker,
                     dst_decode_worker,
-                    ..
+                    ready_tick,
                 } => {
                     if src_prefill_worker >= self.prefill_workers.len()
                         || dst_decode_worker >= self.decode_workers.len()
                     {
                         return Err(InvariantError::new("invalid Transferring worker index"));
                     }
+                    let blocks = r.active_tokens.len().div_ceil(bs) as u64;
+                    expected_active_by_age.insert(age_key);
+                    expected_prefill_active[src_prefill_worker].insert((imp, idx));
+                    expected_transferring.insert((Reverse(imp), idx));
+                    expected_transferring_by_ready.insert((ready_tick, idx));
+                    expected_transferring_blocks[dst_decode_worker] =
+                        expected_transferring_blocks[dst_decode_worker].saturating_add(blocks);
                     expected_prefill
                         .entry(src_prefill_worker)
                         .or_default()
@@ -1693,6 +1857,8 @@ impl DisaggCluster {
                     if worker >= self.decode_workers.len() {
                         return Err(InvariantError::new("invalid Decoding worker index"));
                     }
+                    expected_active_by_age.insert(age_key);
+                    expected_decoding_idx[worker].insert((imp, idx));
                     expected_decode
                         .entry(worker)
                         .or_default()
@@ -1707,6 +1873,22 @@ impl DisaggCluster {
                     completed_count += 1;
                 }
             }
+        }
+
+        if expected_pending != self.pending_arrivals
+            || expected_needs_routing != self.needs_routing
+            || expected_active_by_age != self.active_by_age
+            || expected_prefill_queue != self.prefill_queue_by_worker
+            || expected_prefilling_only != self.prefilling_only_by_worker
+            || expected_prefill_active != self.prefill_active_by_worker
+            || expected_transferring != self.transferring
+            || expected_transferring_by_ready != self.transferring_by_ready
+            || expected_transferring_blocks != self.transferring_blocks_by_decode
+            || expected_decoding_idx != self.decoding_by_worker
+        {
+            return Err(InvariantError::new(
+                "disaggregated cluster state index diverged from request states",
+            ));
         }
 
         if completed_count != self.requests_completed {
@@ -1738,5 +1920,71 @@ impl DisaggCluster {
         }
 
         Ok(total_work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_preemption_deadlocks_four_slot_two_request_decode_workload() {
+        let cfg = DisaggConfig {
+            prefill_workers: 2,
+            decode_workers: 1,
+            prefill_capacity: 8,
+            decode_capacity: 4,
+            block_size: 4,
+            policy: Policy::PrefixLru,
+            chunk_token_budget: 16,
+            max_decode_batch: 4,
+            max_concurrent_prefills_per_worker: 4,
+            kv_transfer_base_ticks: 0,
+            kv_transfer_ticks_per_block: 0,
+            prefill_aging_interval: 4,
+            prefill_max_starvation_ticks: 12,
+            routing: RoutingStrategy::RoundRobin,
+        };
+        let reqs = [
+            ClusterRequest {
+                request_id: "r1".to_string(),
+                tenant_id: "t1".to_string(),
+                arrival_tick: 0,
+                priority: 3,
+                prompt_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                max_decode_tokens: 8,
+            },
+            ClusterRequest {
+                request_id: "r2".to_string(),
+                tenant_id: "t2".to_string(),
+                arrival_tick: 0,
+                priority: 3,
+                prompt_tokens: vec![11, 12, 13, 14, 15, 16, 17, 18],
+                max_decode_tokens: 8,
+            },
+        ];
+
+        let mut no_preempt = DisaggCluster::new(cfg.clone()).expect("no_preempt");
+        no_preempt.preemption_enabled = false;
+        for r in &reqs {
+            no_preempt.submit(r.clone()).unwrap();
+        }
+        no_preempt.run_ticks(50).expect("50 ticks bounded");
+        assert!(!no_preempt.is_complete());
+        let np_stats = no_preempt.stats();
+        assert_eq!(np_stats.decode_preemptions, 0);
+        assert_eq!(np_stats.decode_tokens_generated, 0);
+        assert!(np_stats.decode_oom_deferrals >= 50);
+
+        let mut with_preempt = DisaggCluster::new(cfg).expect("with_preempt");
+        for r in &reqs {
+            with_preempt.submit(r.clone()).unwrap();
+        }
+        let wp_stats = with_preempt
+            .run_until_complete()
+            .expect("with preemption must complete");
+        assert_eq!(wp_stats.requests_completed, 2);
+        assert!(wp_stats.decode_preemptions >= 1);
+        with_preempt.check_invariants().expect("inv");
     }
 }

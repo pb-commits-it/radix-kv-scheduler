@@ -864,15 +864,18 @@ fn p7_negative_control_property_discriminators() {
         },
     ];
 
-    let mut tiered_disabled = TieredKvCache::new(guard_cfg.clone()).expect("disabled guard");
-    tiered_disabled.set_exclusive_orphan_guard_enabled(false);
-    for cmd in &guard_cmds {
-        tiered_disabled.apply(cmd, false).unwrap();
+    #[cfg(feature = "mutants")]
+    {
+        let mut tiered_disabled = TieredKvCache::new(guard_cfg.clone()).expect("disabled guard");
+        tiered_disabled.set_exclusive_orphan_guard_enabled(false);
+        for cmd in &guard_cmds {
+            tiered_disabled.apply(cmd, false).unwrap();
+        }
+        let inv_err = tiered_disabled
+            .check_invariants()
+            .expect_err("disabling Exclusive duplicate-orphan guard must trip check_invariants()");
+        assert_eq!(inv_err.code, ErrorCode::ErrInvariantViolation);
     }
-    let inv_err = tiered_disabled
-        .check_invariants()
-        .expect_err("disabling Exclusive duplicate-orphan guard must trip check_invariants()");
-    assert_eq!(inv_err.code, ErrorCode::ErrInvariantViolation);
 
     let mut tiered_guard = TieredKvCache::new(guard_cfg).expect("enabled guard");
     for cmd in &guard_cmds {
@@ -921,20 +924,23 @@ fn p7_negative_control_property_discriminators() {
         },
     ];
 
-    let mut no_preempt = DisaggCluster::new(disagg_deadlock_cfg.clone()).expect("no_preempt");
-    no_preempt.set_preemption_enabled(false);
-    for r in &deadlock_reqs {
-        no_preempt.submit(r.clone()).unwrap();
+    #[cfg(feature = "mutants")]
+    {
+        let mut no_preempt = DisaggCluster::new(disagg_deadlock_cfg.clone()).expect("no_preempt");
+        no_preempt.set_preemption_enabled(false);
+        for r in &deadlock_reqs {
+            no_preempt.submit(r.clone()).unwrap();
+        }
+        no_preempt.run_ticks(50).expect("50 ticks bounded");
+        assert!(
+            !no_preempt.is_complete(),
+            "without preemption, 4-slot 2-request decode workload must stall in deadlock"
+        );
+        let np_stats = no_preempt.stats();
+        assert_eq!(np_stats.decode_preemptions, 0);
+        assert_eq!(np_stats.decode_tokens_generated, 0);
+        assert!(np_stats.decode_oom_deferrals >= 50);
     }
-    no_preempt.run_ticks(50).expect("50 ticks bounded");
-    assert!(
-        !no_preempt.is_complete(),
-        "without preemption, 4-slot 2-request decode workload must stall in deadlock"
-    );
-    let np_stats = no_preempt.stats();
-    assert_eq!(np_stats.decode_preemptions, 0);
-    assert_eq!(np_stats.decode_tokens_generated, 0);
-    assert!(np_stats.decode_oom_deferrals >= 50);
 
     let mut with_preempt = DisaggCluster::new(disagg_deadlock_cfg).expect("with_preempt");
     for r in &deadlock_reqs {
