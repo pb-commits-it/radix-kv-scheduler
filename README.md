@@ -23,7 +23,7 @@ All plotted numbers below are exact integer semantic outputs from `rkv-sim bench
 1. **Multi-Tenant Fair-Share KV Quota & Starvation-Free Scheduler (`src/tenant.rs`)**:
    - Bijective per-tenant local ID namespace (`"{tenant_id}/{local_id}"`) preventing cross-tenant handle collisions or unauthorized `UNPIN`/`RELEASE`.
    - Full lease and sequence pin attribution with dual charging: full-charge hard quotas enforced atomically via `Scheduler::apply_checked` (reusing `UndoLog` rollback) plus exact integer proportional `fair_share_milli` (`sum_T fair_share_milli(T) == 1_000 * unique_pinned_blocks`) for soft quotas and tie-breaks.
-   - Two-band priority aging with least-recently-served guarded ordering (bounding feasible head wait to `max_starvation_ticks + (tenant_count - 1)`), weighted Deficit Round Robin (DRR) within the same effective-priority band (priority strictly dominates DRR), Jain's fairness index over all demanding tenants (returning `10_000` when all demanding tenants have zero served tokens), OOM capacity reservation, dependency-safe `Release`/`Unpin` bypass (including for reservation-skipped allocating heads), stall detection, and state-versioned blocked-head memoization.
+   - Two-band priority aging with least-recently-served guarded ordering (bounding head wait to `max_starvation_ticks + (tenant_count - 1)` when all queued heads are feasible without contention, plus freeing/bypass ticks under capacity contention), weighted Deficit Round Robin (DRR) within the same effective-priority band (priority strictly dominates DRR), Jain's fairness index over all demanding tenants (returning `10_000` when all demanding tenants have zero served tokens), OOM capacity reservation with zero-progress fallback for dependent allocating sequences (such as `[APPEND s, RELEASE s]`), dependency-safe `Release`/`Unpin` bypass, stall detection, and state-versioned quota & OOM blocked-head memoization.
 2. **Multi-Tier `HBM -> DRAM -> NVMe` Eviction & Offload Simulator (`src/tiered.rs`)**:
    - Composes directly atop `Scheduler::apply_with_trace` (zero duplicated ingest logic).
    - Supports `Exclusive` and opportunistic warm-copy `Inclusive` tiering, `DemoteOnEvict`, `SelectivePrefixDepth`, and `WriteThrough` (`Inclusive` + `dram_capacity >= 1`) policies, `Lru` and `PrefixDepthLru` cold-tier eviction, idempotent `ColdTier::upsert` (safe at zero capacity), causal parent+token promotion verification, exact integer latency/bandwidth accounting, and 3-tier block conservation invariants.
@@ -90,11 +90,13 @@ The first non-blank line must be a unique `config` record specifying `"schema": 
 {"type":"request","request_id":"r1","tenant_id":"a1","arrival_tick":0,"priority":3,"prompt_tokens":[1,2,3,4,5,6,7,8],"max_decode_tokens":2}
 ```
 
-Anti-DoS static & runtime work caps:
+Anti-DoS static, footprint & runtime work caps:
 - `<= 16_384` records, `<= 1_024` tokens per command/prompt, `<= 1_048_576` cumulative tokens
+- Total simulated slot footprint bounded at Stage 5 (validated purely numerically with zero throwaway engine allocation): `capacity <= 65_536` (`single`/`tenant`), `hbm_capacity + dram_capacity + nvme_capacity <= 196_608` (`tiered`), and `prefill_workers * prefill_capacity + decode_workers * decode_capacity <= 262_144` (`MAX_DISAGG_TOTAL_SLOTS`, `disagg`)
 - `arrival_tick <= 100_000`, `max_decode_tokens <= 4_096` per request, cumulative `max_decode_tokens <= 65_536`
 - `tick.count` in `1..=4_096`, cumulative explicit `tick.count <= 65_536`
 - Runtime simulation step ceiling `MAX_SIM_TICKS = 200_000` (`ERR_LIMIT_SIM_TICKS`)
+- Bounded invariant verification: `replay` and `compare-jsonl` run one full end-of-run (or on-error, preserving Stage-8-over-Stage-7 precedence) invariant pass per engine, visiting `<= total_slots` slots and hashing each live sealed block at most once, while OOM and quota blocked-head memoization prevents redundant full trial ingests on blocked tenant heads
 
 ## Input Hygiene & Bounds
 

@@ -355,10 +355,16 @@ fn parse_cli_args(
                         ),
                     ));
                 };
-                let parsed_it = val
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&n| (1..=MAX_BENCH_ITERATIONS).contains(&n));
+                let is_canonical_pos_uint = !val.is_empty()
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && !val.starts_with('0');
+                let parsed_it = if is_canonical_pos_uint {
+                    val.parse::<u32>()
+                        .ok()
+                        .filter(|&n| (1..=MAX_BENCH_ITERATIONS).contains(&n))
+                } else {
+                    None
+                };
                 let Some(n) = parsed_it else {
                     return Err((
                         is_v2,

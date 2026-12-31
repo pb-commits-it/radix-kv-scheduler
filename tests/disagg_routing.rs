@@ -415,7 +415,7 @@ fn lower_importance_handoff_never_preempts_higher_importance_active_decode() {
     // r_mid (priority 6, arrival 0, submit_seq 1) occupies 3 blocks? Wait: make r_star stay on prefill
     // so NEITHER r_hi nor r_lo is r*, isolating pure importance ordering!
     // Specifically:
-    // - r_star (arrival 0, priority 0, long 32-token prompt, chunk_budget=4 -> takes 8 prefill ticks on p0!)
+    // - r_star (arrival 0, priority 0, prompt of 32 tokens, chunk budget 4 -> takes 8 prefill ticks on p0!)
     // - r_hi   (arrival 1, priority 7, 12-token prompt = 3 blocks, 4 decode tokens -> active on d0!)
     // - r_lo   (arrival 2, priority 1, 8-token prompt = 2 blocks, 1 decode token -> arrives at Step B on d0!)
     // r_lo is NOT r* and importance(r_lo) < importance(r_hi), so Step B MUST NOT preempt r_hi!
@@ -609,4 +609,19 @@ fn oversized_request_and_reserved_prompt_token_fail_closed() {
         .unwrap_err();
     assert_eq!(err_dup.code, ErrorCode::ErrDuplicateRequest);
     cluster.check_invariants().expect("inv");
+}
+
+#[test]
+fn disagg_total_slot_footprint_cap_rejects_oversized_cluster_numerically() {
+    let mut cfg = default_disagg_config(64, 64, RoutingStrategy::RoundRobin);
+    cfg.prefill_capacity = 65_536;
+    cfg.decode_capacity = 65_536;
+    cfg.block_size = 1;
+    cfg.chunk_token_budget = 1;
+    cfg.max_decode_batch = 1;
+
+    let err = cfg.validate().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ErrInvalidDisaggConfig);
+    let err2 = DisaggCluster::new(cfg).err().expect("must fail closed");
+    assert_eq!(err2.code, ErrorCode::ErrInvalidDisaggConfig);
 }

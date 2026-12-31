@@ -976,3 +976,201 @@ fn memoized_blocked_head_avoids_redundant_trial_ingests_under_quota_flood() {
     assert!(ts.stats().memoized_skips >= 32 * 99);
     ts.check_invariants().expect("inv");
 }
+
+#[test]
+fn oom_reservation_fallback_completes_append_then_release_workload() {
+    // Under OOM reservation, a competing tenant with `[APPEND b, RELEASE b]` cannot bypass
+    // `RELEASE b` ahead of `APPEND b` (causal dependency). Zero-progress reservation fallback
+    // must relax the reservation for one pass so `APPEND b`, `RELEASE b`, and `ADMIT a` all
+    // complete cleanly instead of declaring an irrecoverable stall.
+    let mut ts = TenantScheduler::new(
+        6,
+        1,
+        Policy::PrefixLru,
+        FairShareConfig {
+            aging_interval: 1,
+            max_starvation_ticks: 1,
+            drr_quantum_tokens: 1,
+        },
+    )
+    .expect("new");
+    for tid in ["a", "b"] {
+        ts.register_tenant(TenantConfig {
+            tenant_id: tid.to_string(),
+            weight: 1,
+            hard_quota_blocks: 6,
+            soft_quota_blocks: 0,
+            base_priority: 0,
+        })
+        .unwrap();
+    }
+
+    ts.enqueue("b", admit("b", vec![1, 2, 3, 4]), None).unwrap();
+    ts.schedule_tick().expect("tick 1");
+
+    ts.enqueue("a", admit("a", vec![9, 9, 9, 9]), None).unwrap();
+    ts.enqueue("b", append("b", vec![5]), None).unwrap();
+    ts.enqueue("b", release("b"), None).unwrap();
+
+    let status = ts.drain(20).expect("drain must complete");
+    match status {
+        DrainStatus::Completed {
+            ticks_elapsed,
+            requests_served,
+        } => {
+            assert_eq!(ticks_elapsed, 3);
+            assert_eq!(requests_served, 3);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(ts.stats().requests_served, 4);
+    assert_eq!(ts.total_queued(), 0);
+    ts.check_invariants().expect("inv");
+
+    // Also verify fallback prioritizes tenants with a queued Release ahead of non-releasing fillers.
+    let mut ts2 = TenantScheduler::new(
+        6,
+        1,
+        Policy::PrefixLru,
+        FairShareConfig {
+            aging_interval: 1,
+            max_starvation_ticks: 1,
+            drr_quantum_tokens: 1,
+        },
+    )
+    .expect("new2");
+    for (tid, prio) in [("a", 0), ("b", 0), ("c", 7)] {
+        ts2.register_tenant(TenantConfig {
+            tenant_id: tid.to_string(),
+            weight: 1,
+            hard_quota_blocks: 6,
+            soft_quota_blocks: 0,
+            base_priority: prio,
+        })
+        .unwrap();
+    }
+    ts2.enqueue("b", admit("b", vec![1, 2, 3, 4]), None)
+        .unwrap();
+    ts2.schedule_tick().expect("b admit");
+
+    ts2.enqueue("a", admit("a", vec![9, 9, 9, 9]), None)
+        .unwrap();
+    ts2.enqueue("c", admit("c", vec![7, 8]), Some(7)).unwrap();
+    ts2.enqueue("b", append("b", vec![5]), None).unwrap();
+    ts2.enqueue("b", release("b"), None).unwrap();
+
+    let status2 = ts2.drain(20).expect("drain with competing filler");
+    assert!(matches!(status2, DrainStatus::Completed { .. }));
+    assert_eq!(ts2.stats().requests_served, 5);
+    ts2.check_invariants().expect("inv2");
+}
+
+#[test]
+fn oom_blocked_head_memoization_skips_unrelated_churn_and_unblocks_on_holder_release() {
+    // Holder pins 6 blocks in a 7-block pool (1 free). Blocked tenants want 2 new blocks
+    // (shortfall = 1). Unrelated tenant `c` alternates 1-block ADMIT/RELEASE 60 times.
+    // OOM memoization must NOT re-trial blocked heads during `c`'s churn, yet MUST unblock
+    // them immediately once holder releases!
+    let mut ts = TenantScheduler::new(
+        7,
+        1,
+        Policy::PrefixLru,
+        FairShareConfig {
+            aging_interval: 10_000,
+            max_starvation_ticks: 50_000,
+            drr_quantum_tokens: 1,
+        },
+    )
+    .expect("new");
+    ts.register_tenant(TenantConfig {
+        tenant_id: "h".to_string(),
+        weight: 1,
+        hard_quota_blocks: 6,
+        soft_quota_blocks: 0,
+        base_priority: 7,
+    })
+    .unwrap();
+    ts.register_tenant(TenantConfig {
+        tenant_id: "c".to_string(),
+        weight: 1,
+        hard_quota_blocks: 2,
+        soft_quota_blocks: 0,
+        base_priority: 0,
+    })
+    .unwrap();
+    for i in 0..8u32 {
+        ts.register_tenant(TenantConfig {
+            tenant_id: format!("x{i}"),
+            weight: 1,
+            hard_quota_blocks: 7,
+            soft_quota_blocks: 0,
+            base_priority: 7,
+        })
+        .unwrap();
+    }
+
+    ts.enqueue("h", admit("h1", vec![10, 11, 12, 13, 14, 15]), Some(7))
+        .unwrap();
+    ts.schedule_tick().expect("h admit");
+
+    for i in 0..8u32 {
+        ts.enqueue(
+            &format!("x{i}"),
+            admit("x", vec![10, 11, 12, 13, 14, 90 + i, 100 + i]),
+            Some(7),
+        )
+        .unwrap();
+    }
+    for j in 0..60u32 {
+        ts.enqueue("c", admit(&format!("c{j}"), vec![500]), Some(0))
+            .unwrap();
+        ts.enqueue("c", release(&format!("c{j}")), Some(0)).unwrap();
+    }
+
+    let trials_before = ts.stats().trial_ingests;
+    for _ in 0..120 {
+        let out = ts.schedule_tick().expect("churn tick");
+        assert!(out.served.is_some());
+    }
+    let trials_delta = ts.stats().trial_ingests - trials_before;
+    // Exact: 8 single-shot OOM failures for x0..x7 + 60 cheap admits for c = 68 total trials!
+    assert_eq!(trials_delta, 8 + 60);
+    assert!(ts.stats().memoized_skips >= 8 * 119);
+
+    // Now holder releases h1 -> blocked tenants MUST invalidate and commit immediately!
+    ts.enqueue("h", release("h1"), Some(7)).unwrap();
+    let release_tick = ts.schedule_tick().expect("holder release");
+    assert_eq!(release_tick.served.unwrap().tenant_id, "h");
+
+    let unblock_tick = ts.schedule_tick().expect("blocked head commits");
+    let served = unblock_tick
+        .served
+        .expect("x0 must retry and commit after holder release");
+    assert!(served.tenant_id.starts_with('x'));
+    ts.check_invariants().expect("inv");
+}
+
+#[test]
+fn runtime_error_messages_do_not_expose_internal_namespaced_ids() {
+    let mut ts =
+        TenantScheduler::new(4, 4, Policy::PrefixLru, FairShareConfig::default()).expect("new");
+    ts.register_tenant(TenantConfig {
+        tenant_id: "beta".to_string(),
+        weight: 1,
+        hard_quota_blocks: 4,
+        soft_quota_blocks: 2,
+        base_priority: 1,
+    })
+    .unwrap();
+    ts.enqueue_with_source("beta", release("missing_seq"), None, Some(42), Some(7))
+        .unwrap();
+    let err = ts.schedule_tick().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ErrUnknownSeq);
+    assert!(
+        !err.message.contains("beta/missing_seq"),
+        "error message leaked internal namespace prefix: {:?}",
+        err.message
+    );
+    assert!(err.message.contains("missing_seq"));
+    assert_eq!(ts.last_error_source(), (Some(42), Some(7)));
+}

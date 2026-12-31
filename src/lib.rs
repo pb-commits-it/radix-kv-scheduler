@@ -22,9 +22,9 @@ pub use crate::disagg::{
     ClusterRequest, DisaggCluster, DisaggConfig, DisaggStats, RequestSummary, RoutingStrategy,
     DECODE_TOKEN_BASE, DECODE_TOKEN_STRIDE, MAX_ARRIVAL_TICK, MAX_CHUNK_TOKEN_BUDGET,
     MAX_CLUSTER_REQUESTS, MAX_CONCURRENT_PREFILLS_PER_WORKER, MAX_DECODE_BATCH,
-    MAX_DECODE_TOKENS_PER_REQ, MAX_DECODE_WORKERS, MAX_HIT_WEIGHT_BPS, MAX_KV_TRANSFER_BASE_TICKS,
-    MAX_KV_TRANSFER_TICKS_PER_BLOCK, MAX_LOAD_PENALTY_BPS, MAX_LOAD_SKEW_TOKENS,
-    MAX_PREFILL_WORKERS, MAX_TOTAL_DECODE_TOKENS,
+    MAX_DECODE_TOKENS_PER_REQ, MAX_DECODE_WORKERS, MAX_DISAGG_TOTAL_SLOTS, MAX_HIT_WEIGHT_BPS,
+    MAX_KV_TRANSFER_BASE_TICKS, MAX_KV_TRANSFER_TICKS_PER_BLOCK, MAX_LOAD_PENALTY_BPS,
+    MAX_LOAD_SKEW_TOKENS, MAX_PREFILL_WORKERS, MAX_TOTAL_DECODE_TOKENS,
 };
 pub use crate::error::{
     ErrorCode, InvariantError, OracleMismatch, ParseError, SchedError, StructuredError,
@@ -37,11 +37,12 @@ pub use crate::grammar::{
     ORACLE_MAX_COMMANDS, ORACLE_MAX_HANDLE_CMDS, ORACLE_MAX_PREFIX_TOKENS, ORACLE_MAX_TOTAL_TOKENS,
 };
 pub use crate::jsonl::{
-    compare_jsonl, parse_jsonl_trace, replay_jsonl, CompareJsonlDeltas, CompareJsonlOutcome,
-    DisaggCompareDeltas, DisaggReplayOutcome, ParsedJsonlTrace, ReplayOptions, ReplayOutcome,
-    RoutingOverride, TenantCompareDeltas, TenantReplayOutcome, TieredCompareDeltas,
-    TieredReplayOutcome, WorkloadConfig, WorkloadMode, WorkloadRecord, MAX_EXPLICIT_TICK_COUNT,
-    MAX_JSONL_LINE_BYTES, MAX_JSON_DEPTH, MAX_TOTAL_EXPLICIT_TICKS, WORKLOAD_SCHEMA_V1,
+    compare_jsonl, parse_jsonl_trace, replay_jsonl, replay_jsonl_with_metrics, CompareJsonlDeltas,
+    CompareJsonlOutcome, DisaggCompareDeltas, DisaggReplayOutcome, ParsedJsonlTrace, ReplayOptions,
+    ReplayOutcome, ReplayWorkMetrics, RoutingOverride, TenantCompareDeltas, TenantReplayOutcome,
+    TieredCompareDeltas, TieredReplayOutcome, WorkloadConfig, WorkloadMode, WorkloadRecord,
+    MAX_EXPLICIT_TICK_COUNT, MAX_JSONL_LINE_BYTES, MAX_JSON_DEPTH, MAX_TOTAL_EXPLICIT_TICKS,
+    WORKLOAD_SCHEMA_V1,
 };
 pub use crate::model::{
     BlockId, ChainHash, PartialTailBlock, Policy, SchedulerSnapshot, SealedBlock, SeqHandle, Slot,
@@ -50,7 +51,7 @@ pub use crate::model::{
 pub use crate::oracle::FlatOracle;
 #[cfg(feature = "mutants")]
 pub use crate::scheduler::Mutant;
-pub use crate::scheduler::{EvictedBlock, Scheduler, SealedEvent, SealedEventKind};
+pub use crate::scheduler::{EvictedBlock, InvariantWork, Scheduler, SealedEvent, SealedEventKind};
 pub use crate::sha256::{chain_hash, hex_encode, hex_prefix_16, Sha256, GENESIS_HASH};
 pub use crate::tenant::{
     DrainStatus, FairShareConfig, ServedRequest, TenantConfig, TenantScheduler,

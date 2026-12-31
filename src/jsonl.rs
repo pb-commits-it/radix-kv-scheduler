@@ -143,6 +143,13 @@ pub struct ReplayOptions {
     pub allow_oom_refusal: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayWorkMetrics {
+    pub invariant_checks: u64,
+    pub invariant_slots_visited: u64,
+    pub invariant_hashes_verified: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TenantReplayOutcome {
     pub error: Option<StructuredError>,
@@ -1016,8 +1023,9 @@ fn parse_config_record(
                 drr_quantum_tokens: opt_u64(obj, "drr_quantum_tokens", line)?
                     .unwrap_or(defaults.drr_quantum_tokens),
             };
-            // Validate via TenantScheduler::new (fail-closed Stage 5).
-            TenantScheduler::new(capacity, block_size, policy, fair_share.clone())
+            // Validate purely numerically without allocating a throwaway scheduler (Stage 5).
+            fair_share
+                .validate()
                 .map_err(|e| ParseError::new(e.code, Some(line), e.message))?;
             Ok(WorkloadConfig::Tenant {
                 capacity,
@@ -1123,7 +1131,7 @@ fn parse_config_record(
                 cold_eviction,
                 latency: TierLatencyModel::default(),
             };
-            TieredKvCache::new(cfg.clone())
+            cfg.validate()
                 .map_err(|e| ParseError::new(e.code, Some(line), e.message))?;
             Ok(WorkloadConfig::Tiered(cfg))
         }
@@ -1207,7 +1215,7 @@ fn parse_config_record(
                 prefill_max_starvation_ticks,
                 routing,
             };
-            DisaggCluster::new(cfg.clone())
+            cfg.validate()
                 .map_err(|e| ParseError::new(e.code, Some(line), e.message))?;
             Ok(WorkloadConfig::Disagg(cfg))
         }
@@ -1700,6 +1708,15 @@ pub fn replay_jsonl(
     trace: &ParsedJsonlTrace,
     opts: &ReplayOptions,
 ) -> Result<ReplayOutcome, StructuredError> {
+    replay_jsonl_with_metrics(trace, opts).map(|(out, _)| out)
+}
+
+/// Replays a parsed `rkv-workload/v1` trace and returns both the outcome and deterministic
+/// end-of-run invariant verification work counters.
+pub fn replay_jsonl_with_metrics(
+    trace: &ParsedJsonlTrace,
+    opts: &ReplayOptions,
+) -> Result<(ReplayOutcome, ReplayWorkMetrics), StructuredError> {
     if opts.routing_override.is_some() && trace.config.mode() != WorkloadMode::Disagg {
         return Err(StructuredError::new(
             ErrorCode::ErrJsonlInvalidValue,
@@ -1769,8 +1786,10 @@ fn replay_single(
     policy: Policy,
     records: &[WorkloadRecord],
     allow_oom_refusal: bool,
-) -> ReplayOutcome {
+) -> (ReplayOutcome, ReplayWorkMetrics) {
     let mut sched = Scheduler::new(capacity, block_size, policy).expect("validated config");
+    let mut metrics = ReplayWorkMetrics::default();
+
     for rec in records {
         let WorkloadRecord::Command {
             line,
@@ -1780,46 +1799,72 @@ fn replay_single(
         else {
             continue;
         };
-        let res = sched.apply(command, allow_oom_refusal);
-        if let Err(inv) = sched.check_invariants() {
-            return ReplayOutcome::Single {
-                policy,
-                allow_oom_refusal,
-                output: PolicyRunOutput {
-                    error: Some(StructuredError::new(
-                        inv.code,
-                        Some(*line),
-                        Some(*cmd_index),
-                        inv.message,
-                    )),
-                    snapshot: sched.snapshot(),
+        if let Err(se) = sched.apply(command, allow_oom_refusal) {
+            metrics.invariant_checks += 1;
+            match sched.check_invariants_with_work() {
+                Ok(w) => {
+                    metrics.invariant_slots_visited += w.slots_visited;
+                    metrics.invariant_hashes_verified += w.chain_hashes_verified;
+                }
+                Err(inv) => {
+                    return (
+                        ReplayOutcome::Single {
+                            policy,
+                            allow_oom_refusal,
+                            output: PolicyRunOutput {
+                                error: Some(StructuredError::new(
+                                    inv.code,
+                                    Some(*line),
+                                    Some(*cmd_index),
+                                    inv.message,
+                                )),
+                                snapshot: sched.snapshot(),
+                            },
+                        },
+                        metrics,
+                    );
+                }
+            }
+            return (
+                ReplayOutcome::Single {
+                    policy,
+                    allow_oom_refusal,
+                    output: PolicyRunOutput {
+                        error: Some(StructuredError::new(
+                            se.code,
+                            Some(*line),
+                            Some(*cmd_index),
+                            se.message,
+                        )),
+                        snapshot: sched.snapshot(),
+                    },
                 },
-            };
-        }
-        if let Err(se) = res {
-            return ReplayOutcome::Single {
-                policy,
-                allow_oom_refusal,
-                output: PolicyRunOutput {
-                    error: Some(StructuredError::new(
-                        se.code,
-                        Some(*line),
-                        Some(*cmd_index),
-                        se.message,
-                    )),
-                    snapshot: sched.snapshot(),
-                },
-            };
+                metrics,
+            );
         }
     }
-    ReplayOutcome::Single {
-        policy,
-        allow_oom_refusal,
-        output: PolicyRunOutput {
-            error: None,
-            snapshot: sched.snapshot(),
+
+    metrics.invariant_checks += 1;
+    let final_err = match sched.check_invariants_with_work() {
+        Ok(w) => {
+            metrics.invariant_slots_visited += w.slots_visited;
+            metrics.invariant_hashes_verified += w.chain_hashes_verified;
+            None
+        }
+        Err(inv) => Some(StructuredError::new(inv.code, None, None, inv.message)),
+    };
+
+    (
+        ReplayOutcome::Single {
+            policy,
+            allow_oom_refusal,
+            output: PolicyRunOutput {
+                error: final_err,
+                snapshot: sched.snapshot(),
+            },
         },
-    }
+        metrics,
+    )
 }
 
 fn replay_tenant(
@@ -1829,9 +1874,10 @@ fn replay_tenant(
     fair_share: &FairShareConfig,
     records: &[WorkloadRecord],
     allow_oom_refusal: bool,
-) -> ReplayOutcome {
+) -> (ReplayOutcome, ReplayWorkMetrics) {
     let mut ts =
         TenantScheduler::new(capacity, block_size, policy, fair_share.clone()).expect("validated");
+    let mut metrics = ReplayWorkMetrics::default();
 
     let make_outcome = |ts: &TenantScheduler,
                         error: Option<StructuredError>,
@@ -1852,12 +1898,12 @@ fn replay_tenant(
     };
 
     for rec in records {
-        let (line, cmd_index, res) = match rec {
+        let (line, cmd_index, res, is_tick) = match rec {
             WorkloadRecord::TenantRegister {
                 line,
                 cmd_index,
                 config,
-            } => (*line, *cmd_index, ts.register_tenant(config.clone())),
+            } => (*line, *cmd_index, ts.register_tenant(config.clone()), false),
             WorkloadRecord::TenantCommand {
                 line,
                 cmd_index,
@@ -1867,8 +1913,15 @@ fn replay_tenant(
             } => (
                 *line,
                 *cmd_index,
-                ts.enqueue(tenant_id, command.clone(), *priority)
-                    .map(|_| ()),
+                ts.enqueue_with_source(
+                    tenant_id,
+                    command.clone(),
+                    *priority,
+                    Some(*line),
+                    Some(*cmd_index),
+                )
+                .map(|_| ()),
+                false,
             ),
             WorkloadRecord::Tick {
                 line,
@@ -1882,56 +1935,90 @@ fn replay_tenant(
                         break;
                     }
                 }
-                (*line, *cmd_index, tick_res)
+                (*line, *cmd_index, tick_res, true)
             }
             _ => continue,
         };
-        if let Err(inv) = ts.check_invariants() {
-            return make_outcome(
-                &ts,
-                Some(StructuredError::new(
-                    inv.code,
-                    Some(line),
-                    Some(cmd_index),
-                    inv.message,
-                )),
-                ts.total_queued(),
-            );
-        }
         if let Err(se) = res {
-            return make_outcome(
-                &ts,
-                Some(StructuredError::new(
-                    se.code,
-                    Some(line),
-                    Some(cmd_index),
-                    se.message,
-                )),
-                ts.total_queued(),
+            let (err_line, err_cmd_idx) = if is_tick {
+                let (sl, sc) = ts.last_error_source();
+                if sl.is_some() {
+                    (sl, sc)
+                } else {
+                    (Some(line), Some(cmd_index))
+                }
+            } else {
+                (Some(line), Some(cmd_index))
+            };
+            metrics.invariant_checks += 1;
+            match ts.check_invariants_with_work() {
+                Ok(w) => {
+                    metrics.invariant_slots_visited += w.slots_visited;
+                    metrics.invariant_hashes_verified += w.chain_hashes_verified;
+                }
+                Err(inv) => {
+                    return (
+                        make_outcome(
+                            &ts,
+                            Some(StructuredError::new(
+                                inv.code,
+                                err_line,
+                                err_cmd_idx,
+                                inv.message,
+                            )),
+                            ts.total_queued(),
+                        ),
+                        metrics,
+                    );
+                }
+            }
+            return (
+                make_outcome(
+                    &ts,
+                    Some(StructuredError::new(
+                        se.code,
+                        err_line,
+                        err_cmd_idx,
+                        se.message,
+                    )),
+                    ts.total_queued(),
+                ),
+                metrics,
             );
         }
     }
 
     let remaining_budget = MAX_SIM_TICKS.saturating_sub(ts.tick());
     let drain_res = ts.drain(remaining_budget);
-    if let Err(inv) = ts.check_invariants() {
-        return make_outcome(
-            &ts,
-            Some(StructuredError::new(inv.code, None, None, inv.message)),
-            ts.total_queued(),
-        );
+    metrics.invariant_checks += 1;
+    match ts.check_invariants_with_work() {
+        Ok(w) => {
+            metrics.invariant_slots_visited += w.slots_visited;
+            metrics.invariant_hashes_verified += w.chain_hashes_verified;
+        }
+        Err(inv) => {
+            return (
+                make_outcome(
+                    &ts,
+                    Some(StructuredError::new(inv.code, None, None, inv.message)),
+                    ts.total_queued(),
+                ),
+                metrics,
+            );
+        }
     }
 
-    match drain_res {
+    let outcome = match drain_res {
         Ok(DrainStatus::Completed { .. }) => {
             if let Err(e) = ts.fairness_index_bps() {
-                return make_outcome(
+                make_outcome(
                     &ts,
                     Some(StructuredError::new(e.code, None, None, e.message)),
                     0,
-                );
+                )
+            } else {
+                make_outcome(&ts, None, 0)
             }
-            make_outcome(&ts, None, 0)
         }
         Ok(DrainStatus::Stalled {
             remaining_queued,
@@ -1946,12 +2033,13 @@ fn replay_tenant(
                 } else {
                     ErrorCode::ErrOomAllPinned
                 };
+                let (src_line, src_cmd_idx) = ts.oldest_blocked_head_source();
                 make_outcome(
                     &ts,
                     Some(StructuredError::new(
                         code,
-                        None,
-                        None,
+                        src_line,
+                        src_cmd_idx,
                         format!(
                             "irrecoverable tenant scheduler stall with {remaining_queued} queued request(s)"
                         ),
@@ -1962,32 +2050,45 @@ fn replay_tenant(
         }
         Ok(DrainStatus::TickBudgetExhausted {
             remaining_queued, ..
-        }) => make_outcome(
-            &ts,
-            Some(StructuredError::new(
-                ErrorCode::ErrLimitSimTicks,
-                None,
-                None,
-                format!(
-                    "simulation tick cap ({MAX_SIM_TICKS}) exhausted with {remaining_queued} queued request(s)"
-                ),
-            )),
-            remaining_queued,
-        ),
-        Err(se) => make_outcome(
-            &ts,
-            Some(StructuredError::new(se.code, None, None, se.message)),
-            ts.total_queued(),
-        ),
-    }
+        }) => {
+            let (src_line, src_cmd_idx) = ts.oldest_blocked_head_source();
+            make_outcome(
+                &ts,
+                Some(StructuredError::new(
+                    ErrorCode::ErrLimitSimTicks,
+                    src_line,
+                    src_cmd_idx,
+                    format!(
+                        "simulation tick cap ({MAX_SIM_TICKS}) exhausted with {remaining_queued} queued request(s)"
+                    ),
+                )),
+                remaining_queued,
+            )
+        }
+        Err(se) => {
+            let (src_line, src_cmd_idx) = ts.last_error_source();
+            make_outcome(
+                &ts,
+                Some(StructuredError::new(
+                    se.code,
+                    src_line,
+                    src_cmd_idx,
+                    se.message,
+                )),
+                ts.total_queued(),
+            )
+        }
+    };
+    (outcome, metrics)
 }
 
 fn replay_tiered(
     config: &TieredConfig,
     records: &[WorkloadRecord],
     allow_oom_refusal: bool,
-) -> ReplayOutcome {
+) -> (ReplayOutcome, ReplayWorkMetrics) {
     let mut cache = TieredKvCache::new(config.clone()).expect("validated tiered config");
+    let mut metrics = ReplayWorkMetrics::default();
     let make_outcome = |cache: &TieredKvCache, error: Option<StructuredError>| -> ReplayOutcome {
         ReplayOutcome::Tiered(TieredReplayOutcome {
             error,
@@ -2008,35 +2109,61 @@ fn replay_tiered(
         else {
             continue;
         };
-        let res = cache.apply(command, allow_oom_refusal);
-        if let Err(inv) = cache.check_invariants() {
-            return make_outcome(
-                &cache,
-                Some(StructuredError::new(
-                    inv.code,
-                    Some(*line),
-                    Some(*cmd_index),
-                    inv.message,
-                )),
-            );
-        }
-        if let Err(se) = res {
-            return make_outcome(
-                &cache,
-                Some(StructuredError::new(
-                    se.code,
-                    Some(*line),
-                    Some(*cmd_index),
-                    se.message,
-                )),
+        if let Err(se) = cache.apply(command, allow_oom_refusal) {
+            metrics.invariant_checks += 1;
+            match cache.check_invariants_with_work() {
+                Ok(w) => {
+                    metrics.invariant_slots_visited += w.slots_visited;
+                    metrics.invariant_hashes_verified += w.chain_hashes_verified;
+                }
+                Err(inv) => {
+                    return (
+                        make_outcome(
+                            &cache,
+                            Some(StructuredError::new(
+                                inv.code,
+                                Some(*line),
+                                Some(*cmd_index),
+                                inv.message,
+                            )),
+                        ),
+                        metrics,
+                    );
+                }
+            }
+            return (
+                make_outcome(
+                    &cache,
+                    Some(StructuredError::new(
+                        se.code,
+                        Some(*line),
+                        Some(*cmd_index),
+                        se.message,
+                    )),
+                ),
+                metrics,
             );
         }
     }
-    make_outcome(&cache, None)
+
+    metrics.invariant_checks += 1;
+    let final_err = match cache.check_invariants_with_work() {
+        Ok(w) => {
+            metrics.invariant_slots_visited += w.slots_visited;
+            metrics.invariant_hashes_verified += w.chain_hashes_verified;
+            None
+        }
+        Err(inv) => Some(StructuredError::new(inv.code, None, None, inv.message)),
+    };
+    (make_outcome(&cache, final_err), metrics)
 }
 
-fn replay_disagg(config: &DisaggConfig, records: &[WorkloadRecord]) -> ReplayOutcome {
+fn replay_disagg(
+    config: &DisaggConfig,
+    records: &[WorkloadRecord],
+) -> (ReplayOutcome, ReplayWorkMetrics) {
     let mut cluster = DisaggCluster::new(config.clone()).expect("validated disagg config");
+    let mut metrics = ReplayWorkMetrics::default();
     let make_outcome = |cluster: &DisaggCluster, error: Option<StructuredError>| -> ReplayOutcome {
         ReplayOutcome::Disagg(DisaggReplayOutcome {
             error,
@@ -2059,44 +2186,70 @@ fn replay_disagg(config: &DisaggConfig, records: &[WorkloadRecord]) -> ReplayOut
             } => (*line, *cmd_index, cluster.run_ticks(*count)),
             _ => continue,
         };
-        if let Err(inv) = cluster.check_invariants() {
-            return make_outcome(
-                &cluster,
-                Some(StructuredError::new(
-                    inv.code,
-                    Some(line),
-                    Some(cmd_index),
-                    inv.message,
-                )),
-            );
-        }
         if let Err(se) = res {
-            return make_outcome(
-                &cluster,
-                Some(StructuredError::new(
-                    se.code,
-                    Some(line),
-                    Some(cmd_index),
-                    se.message,
-                )),
+            metrics.invariant_checks += 1;
+            match cluster.check_invariants_with_work() {
+                Ok(w) => {
+                    metrics.invariant_slots_visited += w.slots_visited;
+                    metrics.invariant_hashes_verified += w.chain_hashes_verified;
+                }
+                Err(inv) => {
+                    return (
+                        make_outcome(
+                            &cluster,
+                            Some(StructuredError::new(
+                                inv.code,
+                                Some(line),
+                                Some(cmd_index),
+                                inv.message,
+                            )),
+                        ),
+                        metrics,
+                    );
+                }
+            }
+            return (
+                make_outcome(
+                    &cluster,
+                    Some(StructuredError::new(
+                        se.code,
+                        Some(line),
+                        Some(cmd_index),
+                        se.message,
+                    )),
+                ),
+                metrics,
             );
         }
     }
 
     let run_res = cluster.run_until_complete();
-    if let Err(inv) = cluster.check_invariants() {
-        return make_outcome(
-            &cluster,
-            Some(StructuredError::new(inv.code, None, None, inv.message)),
-        );
+    metrics.invariant_checks += 1;
+    match cluster.check_invariants_with_work() {
+        Ok(w) => {
+            metrics.invariant_slots_visited += w.slots_visited;
+            metrics.invariant_hashes_verified += w.chain_hashes_verified;
+        }
+        Err(inv) => {
+            return (
+                make_outcome(
+                    &cluster,
+                    Some(StructuredError::new(inv.code, None, None, inv.message)),
+                ),
+                metrics,
+            );
+        }
     }
     if let Err(se) = run_res {
-        return make_outcome(
-            &cluster,
-            Some(StructuredError::new(se.code, None, None, se.message)),
+        return (
+            make_outcome(
+                &cluster,
+                Some(StructuredError::new(se.code, None, None, se.message)),
+            ),
+            metrics,
         );
     }
-    make_outcome(&cluster, None)
+    (make_outcome(&cluster, None), metrics)
 }
 
 /// Runs side-by-side comparison appropriate to the JSONL trace mode, applying strict
@@ -2117,14 +2270,16 @@ pub fn compare_jsonl(trace: &ParsedJsonlTrace, allow_oom_refusal: bool) -> Compa
                 Policy::PrefixLru,
                 &trace.records,
                 allow_oom_refusal,
-            ),
+            )
+            .0,
             replay_single(
                 *capacity,
                 *block_size,
                 Policy::FlatLru,
                 &trace.records,
                 allow_oom_refusal,
-            ),
+            )
+            .0,
         ),
         WorkloadConfig::Tenant {
             capacity,
@@ -2141,7 +2296,8 @@ pub fn compare_jsonl(trace: &ParsedJsonlTrace, allow_oom_refusal: bool) -> Compa
                 fair_share,
                 &trace.records,
                 allow_oom_refusal,
-            ),
+            )
+            .0,
             replay_tenant(
                 *capacity,
                 *block_size,
@@ -2149,7 +2305,8 @@ pub fn compare_jsonl(trace: &ParsedJsonlTrace, allow_oom_refusal: bool) -> Compa
                 fair_share,
                 &trace.records,
                 allow_oom_refusal,
-            ),
+            )
+            .0,
         ),
         WorkloadConfig::Tiered(cfg) => {
             let hbm_only = TieredConfig {
@@ -2166,8 +2323,8 @@ pub fn compare_jsonl(trace: &ParsedJsonlTrace, allow_oom_refusal: bool) -> Compa
             (
                 "tiered",
                 "hbm_only",
-                replay_tiered(cfg, &trace.records, allow_oom_refusal),
-                replay_tiered(&hbm_only, &trace.records, allow_oom_refusal),
+                replay_tiered(cfg, &trace.records, allow_oom_refusal).0,
+                replay_tiered(&hbm_only, &trace.records, allow_oom_refusal).0,
             )
         }
         WorkloadConfig::Disagg(cfg) => {
@@ -2178,8 +2335,8 @@ pub fn compare_jsonl(trace: &ParsedJsonlTrace, allow_oom_refusal: bool) -> Compa
             (
                 "prefix_affinity",
                 "round_robin",
-                replay_disagg(&pa_cfg, &trace.records),
-                replay_disagg(&rr_cfg, &trace.records),
+                replay_disagg(&pa_cfg, &trace.records).0,
+                replay_disagg(&rr_cfg, &trace.records).0,
             )
         }
     };

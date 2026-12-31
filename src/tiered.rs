@@ -8,9 +8,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ErrorCode, InvariantError, SchedError};
-use crate::grammar::Command;
+use crate::grammar::{Command, MAX_BLOCK_SIZE, MAX_CAPACITY};
 use crate::model::{ChainHash, Policy, StepOutcome, TokenId};
-use crate::scheduler::{EvictedBlock, Scheduler, SealedEvent, SealedEventKind};
+use crate::scheduler::{EvictedBlock, InvariantWork, Scheduler, SealedEvent, SealedEventKind};
 
 pub const MAX_COLD_TIER_CAPACITY: usize = 65_536;
 pub const MAX_LATENCY_PARAM: u64 = 1_000_000_000;
@@ -103,7 +103,25 @@ pub struct TieredConfig {
 }
 
 impl TieredConfig {
-    fn validate(&self) -> Result<(), SchedError> {
+    pub fn validate(&self) -> Result<(), SchedError> {
+        if !(1..=MAX_CAPACITY).contains(&self.hbm_capacity) {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitCapacity,
+                format!(
+                    "hbm_capacity {} outside 1..={MAX_CAPACITY}",
+                    self.hbm_capacity
+                ),
+            ));
+        }
+        if !(1..=MAX_BLOCK_SIZE).contains(&self.block_size) {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitBlockSize,
+                format!(
+                    "block_size {} outside 1..={MAX_BLOCK_SIZE}",
+                    self.block_size
+                ),
+            ));
+        }
         if self.dram_capacity > MAX_COLD_TIER_CAPACITY {
             return Err(SchedError::new(
                 ErrorCode::ErrInvalidTierConfig,
@@ -377,6 +395,7 @@ pub struct TieredKvCache {
     hbm: Scheduler,
     dram: ColdTier,
     nvme: ColdTier,
+    exclusive_orphan_guard_enabled: bool,
     stats: TieredStats,
 }
 
@@ -391,8 +410,15 @@ impl TieredKvCache {
             hbm,
             dram,
             nvme,
+            exclusive_orphan_guard_enabled: true,
             stats: TieredStats::default(),
         })
+    }
+
+    /// Enables or disables the Exclusive-mode duplicate-orphan presence guard (enabled by default;
+    /// disabling is intended solely for negative-control invariant testing).
+    pub fn set_exclusive_orphan_guard_enabled(&mut self, enabled: bool) {
+        self.exclusive_orphan_guard_enabled = enabled;
     }
 
     pub fn config(&self) -> &TieredConfig {
@@ -612,7 +638,8 @@ impl TieredKvCache {
     }
 
     fn should_drop_exclusive_duplicate(&self, e: &EvictedBlock) -> bool {
-        self.config.inclusion == TierInclusion::Exclusive
+        self.exclusive_orphan_guard_enabled
+            && self.config.inclusion == TierInclusion::Exclusive
             && (self.hbm.contains_reachable_hash(e.chain_hash)
                 || self.dram.contains(&e.chain_hash)
                 || self.nvme.contains(&e.chain_hash))
@@ -674,58 +701,55 @@ impl TieredKvCache {
                     .ok_or_else(|| overflow_err("bytes_hbm_to_dram"))?;
 
                 if let Some(victim) = evicted {
-                    if self.config.nvme_capacity > 0 {
-                        self.stats.dram_evictions_to_nvme = self
-                            .stats
-                            .dram_evictions_to_nvme
-                            .checked_add(1)
-                            .ok_or_else(|| overflow_err("dram_evictions_to_nvme"))?;
-                        match self.nvme.upsert(victim.into_block_data(), tick)? {
-                            UpsertOutcome::DroppedZeroCapacity => {
-                                self.stats.dram_drops = self
+                    match self.nvme.upsert(victim.into_block_data(), tick)? {
+                        UpsertOutcome::DroppedZeroCapacity => {
+                            self.stats.dram_drops = self
+                                .stats
+                                .dram_drops
+                                .checked_add(1)
+                                .ok_or_else(|| overflow_err("dram_drops"))?;
+                        }
+                        UpsertOutcome::Refreshed => {
+                            self.stats.dram_evictions_to_nvme = self
+                                .stats
+                                .dram_evictions_to_nvme
+                                .checked_add(1)
+                                .ok_or_else(|| overflow_err("dram_evictions_to_nvme"))?;
+                            self.stats.nvme_refreshes = self
+                                .stats
+                                .nvme_refreshes
+                                .checked_add(1)
+                                .ok_or_else(|| overflow_err("nvme_refreshes"))?;
+                        }
+                        UpsertOutcome::Inserted { evicted: nv_vic } => {
+                            self.stats.dram_evictions_to_nvme = self
+                                .stats
+                                .dram_evictions_to_nvme
+                                .checked_add(1)
+                                .ok_or_else(|| overflow_err("dram_evictions_to_nvme"))?;
+                            self.stats.nvme_inserts = self
+                                .stats
+                                .nvme_inserts
+                                .checked_add(1)
+                                .ok_or_else(|| overflow_err("nvme_inserts"))?;
+                            self.stats.simulated_total_us = self
+                                .stats
+                                .simulated_total_us
+                                .checked_add(self.config.latency.dram_to_nvme_us)
+                                .ok_or_else(|| overflow_err("simulated_total_us"))?;
+                            self.stats.bytes_dram_to_nvme = self
+                                .stats
+                                .bytes_dram_to_nvme
+                                .checked_add(block_bytes)
+                                .ok_or_else(|| overflow_err("bytes_dram_to_nvme"))?;
+                            if nv_vic.is_some() {
+                                self.stats.nvme_drops = self
                                     .stats
-                                    .dram_drops
+                                    .nvme_drops
                                     .checked_add(1)
-                                    .ok_or_else(|| overflow_err("dram_drops"))?;
-                            }
-                            UpsertOutcome::Refreshed => {
-                                self.stats.nvme_refreshes = self
-                                    .stats
-                                    .nvme_refreshes
-                                    .checked_add(1)
-                                    .ok_or_else(|| overflow_err("nvme_refreshes"))?;
-                            }
-                            UpsertOutcome::Inserted { evicted: nv_vic } => {
-                                self.stats.nvme_inserts = self
-                                    .stats
-                                    .nvme_inserts
-                                    .checked_add(1)
-                                    .ok_or_else(|| overflow_err("nvme_inserts"))?;
-                                self.stats.simulated_total_us = self
-                                    .stats
-                                    .simulated_total_us
-                                    .checked_add(self.config.latency.dram_to_nvme_us)
-                                    .ok_or_else(|| overflow_err("simulated_total_us"))?;
-                                self.stats.bytes_dram_to_nvme = self
-                                    .stats
-                                    .bytes_dram_to_nvme
-                                    .checked_add(block_bytes)
-                                    .ok_or_else(|| overflow_err("bytes_dram_to_nvme"))?;
-                                if nv_vic.is_some() {
-                                    self.stats.nvme_drops = self
-                                        .stats
-                                        .nvme_drops
-                                        .checked_add(1)
-                                        .ok_or_else(|| overflow_err("nvme_drops"))?;
-                                }
+                                    .ok_or_else(|| overflow_err("nvme_drops"))?;
                             }
                         }
-                    } else {
-                        self.stats.dram_drops = self
-                            .stats
-                            .dram_drops
-                            .checked_add(1)
-                            .ok_or_else(|| overflow_err("dram_drops"))?;
                     }
                 }
             }
@@ -736,7 +760,13 @@ impl TieredKvCache {
     /// Verifies HBM invariants, cold-tier index/capacity invariants, Exclusive pairwise
     /// disjointness, and exact 3-tier block conservation equations.
     pub fn check_invariants(&self) -> Result<(), InvariantError> {
-        self.hbm.check_invariants()?;
+        self.check_invariants_with_work().map(|_| ())
+    }
+
+    /// Same as [`TieredKvCache::check_invariants`], returning deterministic work counters from
+    /// the HBM [`Scheduler`] scan.
+    pub fn check_invariants_with_work(&self) -> Result<InvariantWork, InvariantError> {
+        let work = self.hbm.check_invariants_with_work()?;
         self.dram.check_invariants("DRAM")?;
         self.nvme.check_invariants("NVMe")?;
 
@@ -803,6 +833,6 @@ impl TieredKvCache {
             )));
         }
 
-        Ok(())
+        Ok(work)
     }
 }

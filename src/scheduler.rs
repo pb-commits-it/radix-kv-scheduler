@@ -88,6 +88,12 @@ pub struct EvictedBlock {
     pub orphaned: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InvariantWork {
+    pub slots_visited: u64,
+    pub chain_hashes_verified: u64,
+}
+
 #[derive(Default)]
 struct CommitTrace {
     sealed_events: Vec<SealedEvent>,
@@ -414,17 +420,19 @@ impl Scheduler {
         hits
     }
 
-    /// Returns the exact count of currently pinned physical blocks (pinned sealed + partial tails).
+    /// Returns the exact count of currently pinned physical blocks (pinned sealed + partial tails)
+    /// in `O(1)` time using the slot partition `capacity == free + unpinned_sealed + pinned`.
     pub fn pinned_block_count(&self) -> u32 {
-        let mut count: u32 = 0;
-        for slot in &self.slots {
-            match slot {
-                Slot::Sealed(b) if b.is_pinned() => count += 1,
-                Slot::Partial(_) => count += 1,
-                _ => {}
-            }
-        }
-        count
+        let free = u32::try_from(self.free_blocks.len()).unwrap_or(u32::MAX);
+        let unpinned = u32::try_from(self.flat_candidates.len()).unwrap_or(u32::MAX);
+        self.capacity.saturating_sub(free).saturating_sub(unpinned)
+    }
+
+    /// Returns the exact count of currently free or unpinned sealed slots in `O(1)` time.
+    pub fn unpinned_slot_count(&self) -> u32 {
+        let free = u32::try_from(self.free_blocks.len()).unwrap_or(u32::MAX);
+        let unpinned = u32::try_from(self.flat_candidates.len()).unwrap_or(u32::MAX);
+        free.saturating_add(unpinned)
     }
 
     fn inc_reachable_hash(&mut self, hash: ChainHash) {
@@ -459,7 +467,8 @@ impl Scheduler {
         allow_oom_refusal: bool,
     ) -> Result<(StepOutcome, Vec<SealedEvent>, Vec<EvictedBlock>), SchedError> {
         let mut trace = CommitTrace::default();
-        let outcome = self.apply_internal(cmd, allow_oom_refusal, |_| Ok(()), Some(&mut trace))?;
+        let outcome =
+            self.apply_internal(cmd, allow_oom_refusal, |_| Ok(()), Some(&mut trace), None)?;
         if !outcome.committed {
             return Ok((outcome, Vec::new(), Vec::new()));
         }
@@ -478,7 +487,27 @@ impl Scheduler {
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
     {
-        self.apply_internal(cmd, allow_oom_refusal, post_check, None)
+        self.apply_internal(cmd, allow_oom_refusal, post_check, None, None)
+    }
+
+    pub(crate) fn apply_checked_with_oom_shortfall<F>(
+        &mut self,
+        cmd: &Command,
+        allow_oom_refusal: bool,
+        post_check: F,
+    ) -> Result<StepOutcome, (SchedError, u64)>
+    where
+        F: FnOnce(&Scheduler) -> Result<(), SchedError>,
+    {
+        let mut shortfall: u64 = 1;
+        self.apply_internal(
+            cmd,
+            allow_oom_refusal,
+            post_check,
+            None,
+            Some(&mut shortfall),
+        )
+        .map_err(|err| (err, shortfall))
     }
 
     fn apply_internal<F>(
@@ -487,17 +516,28 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
+        oom_shortfall: Option<&mut u64>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
     {
         match cmd {
-            Command::Admit { seq_id, tokens } => {
-                self.apply_admit(seq_id, tokens, allow_oom_refusal, post_check, trace)
-            }
-            Command::Append { seq_id, tokens } => {
-                self.apply_append(seq_id, tokens, allow_oom_refusal, post_check, trace)
-            }
+            Command::Admit { seq_id, tokens } => self.apply_admit(
+                seq_id,
+                tokens,
+                allow_oom_refusal,
+                post_check,
+                trace,
+                oom_shortfall,
+            ),
+            Command::Append { seq_id, tokens } => self.apply_append(
+                seq_id,
+                tokens,
+                allow_oom_refusal,
+                post_check,
+                trace,
+                oom_shortfall,
+            ),
             Command::Fork {
                 src_seq_id,
                 dst_seq_id,
@@ -521,6 +561,7 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
+        oom_shortfall: Option<&mut u64>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -574,7 +615,7 @@ impl Scheduler {
             },
         );
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, oom_shortfall) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -627,6 +668,7 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
+        oom_shortfall: Option<&mut u64>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -673,7 +715,7 @@ impl Scheduler {
             prev: Some(prev_handle),
         });
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, oom_shortfall) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -1092,6 +1134,7 @@ impl Scheduler {
         tick: u64,
         undo: &mut Vec<UndoAction>,
         mut trace: Option<&mut CommitTrace>,
+        mut oom_shortfall: Option<&mut u64>,
     ) -> Result<(), SchedError> {
         let bs = self.block_size as usize;
         let mut cursor: usize = 0;
@@ -1148,7 +1191,17 @@ impl Scheduler {
                         .ok_or_else(|| overflow_err("tokens_computed"))?;
                 } else {
                     // CoW split into a freshly allocated PartialTailBlock.
-                    let new_tid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
+                    let new_tid = match self.alloc_physical_block(undo, trace.as_deref_mut()) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            if err.code == ErrorCode::ErrOomAllPinned {
+                                if let Some(sf) = oom_shortfall.as_deref_mut() {
+                                    *sf = 1;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                     let mut combined = match &self.slots[tid as usize] {
                         Slot::Partial(p) => {
                             let mut v = Vec::with_capacity(existing + tokens.len());
@@ -1353,7 +1406,18 @@ impl Scheduler {
                         .ok_or_else(|| overflow_err("block_misses"))?;
                 } else {
                     // CoW seal (cow_refs > 1): allocate new physical block for sealed page.
-                    let new_bid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
+                    let new_bid = match self.alloc_physical_block(undo, trace.as_deref_mut()) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            if err.code == ErrorCode::ErrOomAllPinned {
+                                if let Some(sf) = oom_shortfall.as_deref_mut() {
+                                    let rem_blocks = (tokens.len() - need).div_ceil(bs) as u64;
+                                    *sf = 1u64.saturating_add(rem_blocks);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                     if let Some(tr) = trace.as_deref_mut() {
                         tr.sealed_events.push(SealedEvent {
                             kind: SealedEventKind::MissAllocated,
@@ -1472,7 +1536,17 @@ impl Scheduler {
                 }
             } else {
                 // Prefix miss: allocate and seal new trie block.
-                let new_bid = self.alloc_physical_block(undo, trace.as_deref_mut())?;
+                let new_bid = match self.alloc_physical_block(undo, trace.as_deref_mut()) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        if err.code == ErrorCode::ErrOomAllPinned {
+                            if let Some(sf) = oom_shortfall.as_deref_mut() {
+                                *sf = ((tokens.len() - cursor).div_ceil(bs) as u64).max(1);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 if let Some(tr) = trace.as_deref_mut() {
                     tr.sealed_events.push(SealedEvent {
                         kind: SealedEventKind::MissAllocated,
@@ -1540,7 +1614,17 @@ impl Scheduler {
         if cursor < tokens.len() {
             let rem = &tokens[cursor..];
             let cur_tip = self.seqs.get(seq_id).and_then(|s| s.tip);
-            let new_tid = self.alloc_physical_block(undo, trace)?;
+            let new_tid = match self.alloc_physical_block(undo, trace) {
+                Ok(id) => id,
+                Err(err) => {
+                    if err.code == ErrorCode::ErrOomAllPinned {
+                        if let Some(sf) = oom_shortfall {
+                            *sf = 1;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let prev_slot = std::mem::replace(
                 &mut self.slots[new_tid as usize],
                 Slot::Partial(PartialTailBlock {
@@ -2402,6 +2486,12 @@ impl Scheduler {
 
     /// Verifies all six formal invariants (I1–I6) iteratively with zero recursion.
     pub fn check_invariants(&self) -> Result<(), InvariantError> {
+        self.check_invariants_with_work().map(|_| ())
+    }
+
+    /// Verifies all six formal invariants (I1–I6) iteratively and returns deterministic
+    /// work counters (slots visited and SHA-256 chain hashes verified).
+    pub fn check_invariants_with_work(&self) -> Result<InvariantWork, InvariantError> {
         if self.slots.len() != self.capacity as usize {
             return Err(InvariantError::new("I1: slots.len() != capacity"));
         }
@@ -2410,7 +2500,8 @@ impl Scheduler {
         let mut live_sealed_reachable: u32 = 0;
         let mut live_sealed_orphaned: u32 = 0;
         let mut live_partial_tail: u32 = 0;
-        let mut actual_free = BTreeSet::new();
+        let mut free_count: usize = 0;
+        let mut chain_hashes_verified: u64 = 0;
         let mut expected_flat = BTreeSet::new();
         let mut expected_prefix = BTreeSet::new();
         let mut expected_root = BTreeSet::new();
@@ -2421,7 +2512,7 @@ impl Scheduler {
             let bid = u32::try_from(i).map_err(|_| InvariantError::new("I1: slot idx overflow"))?;
             match slot {
                 Slot::Free => {
-                    actual_free.insert(bid);
+                    free_count += 1;
                 }
                 Slot::Sealed(b) => {
                     if b.block_id != bid {
@@ -2433,12 +2524,15 @@ impl Scheduler {
                     if b.depth < 1 {
                         return Err(InvariantError::new("I3: Sealed.depth < 1"));
                     }
-                    if b.chain_hash != chain_hash(&b.parent_hash, self.block_size, &b.tokens) {
-                        return Err(InvariantError::new(
-                            "I5: Sealed.chain_hash != chain_hash(parent_hash, tokens)",
-                        ));
-                    }
                     if b.orphaned {
+                        // Orphaned blocks are verified here once; reachable blocks are verified
+                        // once in the top-down ancestor-chain pass below.
+                        chain_hashes_verified += 1;
+                        if b.chain_hash != chain_hash(&b.parent_hash, self.block_size, &b.tokens) {
+                            return Err(InvariantError::new(
+                                "I5: Sealed.chain_hash != chain_hash(parent_hash, tokens)",
+                            ));
+                        }
                         live_sealed_orphaned += 1;
                         if b.parent_id.is_some()
                             || !b.children.is_empty()
@@ -2494,12 +2588,17 @@ impl Scheduler {
         }
 
         let live_blocks = live_sealed_reachable + live_sealed_orphaned + live_partial_tail;
-        let free = u32::try_from(actual_free.len())
+        let free = u32::try_from(free_count)
             .map_err(|_| InvariantError::new("I1: free count overflow"))?;
         if live_blocks + free != self.capacity {
             return Err(InvariantError::new("I1: live_blocks + free != capacity"));
         }
-        if actual_free != self.free_blocks {
+        if self.free_blocks.len() != free_count
+            || !self
+                .free_blocks
+                .iter()
+                .all(|&bid| matches!(self.slots.get(bid as usize), Some(Slot::Free)))
+        {
             return Err(InvariantError::new("I1: free_blocks index mismatch"));
         }
         let fe = self
@@ -2693,6 +2792,7 @@ impl Scheduler {
             if b.parent_hash != parent_hash {
                 return Err(InvariantError::new("I5: Sealed.parent_hash mismatch"));
             }
+            chain_hashes_verified += 1;
             let expected_hash = chain_hash(&parent_hash, self.block_size, &b.tokens);
             if b.chain_hash != expected_hash {
                 return Err(InvariantError::new("I5: chain_hash integrity failure"));
@@ -2737,7 +2837,10 @@ impl Scheduler {
             return Err(InvariantError::new("I6: prefix_candidates index mismatch"));
         }
 
-        Ok(())
+        Ok(InvariantWork {
+            slots_visited: self.slots.len() as u64,
+            chain_hashes_verified,
+        })
     }
 }
 

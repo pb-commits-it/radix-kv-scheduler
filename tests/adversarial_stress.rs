@@ -675,6 +675,74 @@ fn p6_adversarial_jsonl_and_anti_dos_mutation_fuzzing() {
     } else {
         panic!("expected tenant replay outcome");
     }
+
+    // 4. Anti-DoS bounded OOM trial-ingest check on crafted <= 1 MiB tenant OOM-blocked trace:
+    // Holder pins 1,000 blocks (cap = 1,001, bs = 1); 80 priority-7 tenants each queue a
+    // 1,001-token ADMIT hitting 999 cached blocks and failing OOM needing 2 free slots;
+    // priority-0 tenant alternates ADMIT/RELEASE 8,105 times!
+    // Monotonic-stack + shortfall OOM memoization must try each blocked head ONCE (80 total)
+    // instead of 80 * 8,105 = 648,400 redundant 1,000-block trial ingests!
+    let mut oom_lines = Vec::with_capacity(16_384);
+    oom_lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":1001,\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}"
+            .to_string(),
+    );
+    oom_lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"h\",\"weight\":1,\"hard_quota_blocks\":1000,\"soft_quota_blocks\":0,\"base_priority\":7}"
+            .to_string(),
+    );
+    oom_lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"c\",\"weight\":1,\"hard_quota_blocks\":2,\"soft_quota_blocks\":0,\"base_priority\":0}"
+            .to_string(),
+    );
+    for i in 0..80u32 {
+        oom_lines.push(format!(
+            "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1001,\"soft_quota_blocks\":0,\"base_priority\":7}}"
+        ));
+    }
+    let zeros_1000 = vec!["0"; 1000].join(",");
+    oom_lines.push(format!(
+        "{{\"type\":\"admit\",\"tenant_id\":\"h\",\"seq_id\":\"h\",\"tokens\":[{zeros_1000}]}}"
+    ));
+    oom_lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+    let zeros_999 = vec!["0"; 999].join(",");
+    for i in 0..80u32 {
+        oom_lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_999},1,2]}}"
+        ));
+    }
+    let c_admit = "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"a\",\"tokens\":[5]}";
+    let c_release = "{\"type\":\"release\",\"tenant_id\":\"c\",\"seq_id\":\"a\"}";
+    for _ in 0..8 {
+        for _ in 0..1_000 {
+            oom_lines.push(c_admit.to_string());
+            oom_lines.push(c_release.to_string());
+        }
+        oom_lines.push("{\"type\":\"tick\",\"count\":2000}".to_string());
+    }
+    for _ in 0..105 {
+        oom_lines.push(c_admit.to_string());
+        oom_lines.push(c_release.to_string());
+    }
+    oom_lines.push("{\"type\":\"tick\",\"count\":210}".to_string());
+    let oom_trace = oom_lines.join("\n") + "\n";
+    assert!(
+        oom_trace.len() < 1_048_576,
+        "OOM probe trace must fit within 1 MiB cap (len={})",
+        oom_trace.len()
+    );
+    let parsed_oom = parse_jsonl_trace(oom_trace.as_bytes()).expect("parse oom probe");
+    let out_oom = replay_jsonl(&parsed_oom, &ReplayOptions::default()).expect("replay oom probe");
+    assert_eq!(out_oom.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out_oom {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrOomAllPinned);
+        // Exact trial ingest count: 1 (h) + 80 (x0..x79 once each) + 8,105 (c admits) = 8,186!
+        assert_eq!(t.tenant_stats.trial_ingests, 1 + 80 + 8_105);
+        assert!(t.tenant_stats.memoized_skips >= 80 * 16_000);
+        assert_eq!(t.stalled_queued, 80);
+    } else {
+        panic!("expected tenant replay outcome for OOM probe");
+    }
 }
 
 #[test]
@@ -755,9 +823,9 @@ fn p7_negative_control_property_discriminators() {
         "without aging, priority-0 victim must wait behind entire backlog (got {no_age_wait})"
     );
 
-    // 2. Tiered Exclusive orphan presence guard discriminator: FlatLru orphan readmit MUST
-    // actively exercise hbm_duplicate_orphan_drops (proving the guard is non-vacuous!).
-    let mut tiered_guard = TieredKvCache::new(TieredConfig {
+    // 2. Simulated disabled Exclusive duplicate-orphan guard trips TieredKvCache::check_invariants(),
+    // while the enabled guard drops the duplicate orphan and preserves all invariants.
+    let guard_cfg = TieredConfig {
         hbm_capacity: 3,
         block_size: 4,
         hbm_policy: Policy::FlatLru,
@@ -767,114 +835,117 @@ fn p7_negative_control_property_discriminators() {
         inclusion: TierInclusion::Exclusive,
         cold_eviction: ColdTierEviction::Lru,
         latency: TierLatencyModel::default(),
-    })
-    .expect("guard");
-    tiered_guard
-        .apply(
-            &Command::Admit {
-                seq_id: "s1".to_string(),
-                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Release {
-                seq_id: "s1".to_string(),
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Admit {
-                seq_id: "s2".to_string(),
-                tokens: vec![10, 11, 12, 13],
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Release {
-                seq_id: "s2".to_string(),
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Admit {
-                seq_id: "s3".to_string(),
-                tokens: vec![20, 21, 22, 23],
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Release {
-                seq_id: "s3".to_string(),
-            },
-            false,
-        )
-        .unwrap();
-    tiered_guard
-        .apply(
-            &Command::Admit {
-                seq_id: "s4".to_string(),
-                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            },
-            false,
-        )
-        .unwrap();
+    };
+    let guard_cmds = [
+        Command::Admit {
+            seq_id: "s1".to_string(),
+            tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+        Command::Release {
+            seq_id: "s1".to_string(),
+        },
+        Command::Admit {
+            seq_id: "s2".to_string(),
+            tokens: vec![10, 11, 12, 13],
+        },
+        Command::Release {
+            seq_id: "s2".to_string(),
+        },
+        Command::Admit {
+            seq_id: "s3".to_string(),
+            tokens: vec![20, 21, 22, 23],
+        },
+        Command::Release {
+            seq_id: "s3".to_string(),
+        },
+        Command::Admit {
+            seq_id: "s4".to_string(),
+            tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+    ];
+
+    let mut tiered_disabled = TieredKvCache::new(guard_cfg.clone()).expect("disabled guard");
+    tiered_disabled.set_exclusive_orphan_guard_enabled(false);
+    for cmd in &guard_cmds {
+        tiered_disabled.apply(cmd, false).unwrap();
+    }
+    let inv_err = tiered_disabled
+        .check_invariants()
+        .expect_err("disabling Exclusive duplicate-orphan guard must trip check_invariants()");
+    assert_eq!(inv_err.code, ErrorCode::ErrInvariantViolation);
+
+    let mut tiered_guard = TieredKvCache::new(guard_cfg).expect("enabled guard");
+    for cmd in &guard_cmds {
+        tiered_guard.apply(cmd, false).unwrap();
+    }
     assert!(
         tiered_guard.stats().hbm_duplicate_orphan_drops >= 1,
         "Exclusive orphan presence guard must actively fire"
     );
     tiered_guard.check_invariants().expect("inv");
 
-    // 3. Without decode preemption, raw 4-slot 2-request decode workload deadlocks with ErrOomAllPinned.
-    let mut raw_decode = Scheduler::new(4, 4, Policy::PrefixLru).expect("raw");
-    raw_decode
-        .apply(
-            &Command::Admit {
-                seq_id: "r1".to_string(),
-                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            },
-            false,
-        )
-        .unwrap();
-    raw_decode
-        .apply(
-            &Command::Admit {
-                seq_id: "r2".to_string(),
-                tokens: vec![11, 12, 13, 14, 15, 16, 17, 18],
-            },
-            false,
-        )
-        .unwrap();
-    let e1 = raw_decode
-        .apply(
-            &Command::Append {
-                seq_id: "r1".to_string(),
-                tokens: vec![100],
-            },
-            false,
-        )
-        .unwrap_err();
-    let e2 = raw_decode
-        .apply(
-            &Command::Append {
-                seq_id: "r2".to_string(),
-                tokens: vec![200],
-            },
-            false,
-        )
-        .unwrap_err();
-    assert_eq!(e1.code, ErrorCode::ErrOomAllPinned);
-    assert_eq!(e2.code, ErrorCode::ErrOomAllPinned);
+    // 3. Simulated disabled DisaggCluster preemption deadlocks on the 4-slot 2-request
+    // decode-OOM workload, while enabled preemption completes 100% cleanly.
+    let disagg_deadlock_cfg = DisaggConfig {
+        prefill_workers: 2,
+        decode_workers: 1,
+        prefill_capacity: 8,
+        decode_capacity: 4,
+        block_size: 4,
+        policy: Policy::PrefixLru,
+        chunk_token_budget: 16,
+        max_decode_batch: 4,
+        max_concurrent_prefills_per_worker: 4,
+        kv_transfer_base_ticks: 0,
+        kv_transfer_ticks_per_block: 0,
+        prefill_aging_interval: 4,
+        prefill_max_starvation_ticks: 12,
+        routing: RoutingStrategy::RoundRobin,
+    };
+    let deadlock_reqs = [
+        ClusterRequest {
+            request_id: "r1".to_string(),
+            tenant_id: "t1".to_string(),
+            arrival_tick: 0,
+            priority: 3,
+            prompt_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            max_decode_tokens: 8,
+        },
+        ClusterRequest {
+            request_id: "r2".to_string(),
+            tenant_id: "t2".to_string(),
+            arrival_tick: 0,
+            priority: 3,
+            prompt_tokens: vec![11, 12, 13, 14, 15, 16, 17, 18],
+            max_decode_tokens: 8,
+        },
+    ];
+
+    let mut no_preempt = DisaggCluster::new(disagg_deadlock_cfg.clone()).expect("no_preempt");
+    no_preempt.set_preemption_enabled(false);
+    for r in &deadlock_reqs {
+        no_preempt.submit(r.clone()).unwrap();
+    }
+    no_preempt.run_ticks(50).expect("50 ticks bounded");
+    assert!(
+        !no_preempt.is_complete(),
+        "without preemption, 4-slot 2-request decode workload must stall in deadlock"
+    );
+    let np_stats = no_preempt.stats();
+    assert_eq!(np_stats.decode_preemptions, 0);
+    assert_eq!(np_stats.decode_tokens_generated, 0);
+    assert!(np_stats.decode_oom_deferrals >= 50);
+
+    let mut with_preempt = DisaggCluster::new(disagg_deadlock_cfg).expect("with_preempt");
+    for r in &deadlock_reqs {
+        with_preempt.submit(r.clone()).unwrap();
+    }
+    let wp_stats = with_preempt
+        .run_until_complete()
+        .expect("with preemption must complete");
+    assert_eq!(wp_stats.requests_completed, 2);
+    assert!(wp_stats.decode_preemptions >= 1);
+    with_preempt.check_invariants().expect("inv");
 
     // 4. RoundRobin strictly loses hit-rate comparison against PrefixAffinity on canonical skew burst.
     let wl = generate_disagg_skew_burst(42, 4, 2, 4);

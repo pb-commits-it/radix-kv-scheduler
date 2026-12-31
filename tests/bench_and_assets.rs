@@ -269,6 +269,14 @@ fn bench_cli_rejects_invalid_suite_iterations_and_unknown_flags() {
             "ERR_CLI_INVALID_ITERATIONS",
         ),
         (
+            &["bench", "--iterations", "+5"],
+            "ERR_CLI_INVALID_ITERATIONS",
+        ),
+        (
+            &["bench", "--iterations", "007"],
+            "ERR_CLI_INVALID_ITERATIONS",
+        ),
+        (
             &["bench", "--suite", "radix", "--suite", "tenant"],
             "ERR_CLI_DUPLICATE_FLAG",
         ),

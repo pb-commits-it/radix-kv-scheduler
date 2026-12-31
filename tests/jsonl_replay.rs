@@ -4,8 +4,9 @@ use std::io::Write;
 use std::process::{Command as ProcCommand, Stdio};
 
 use radix_kv_scheduler::{
-    compare_jsonl, parse_jsonl_trace, replay_jsonl, ErrorCode, Policy, ReplayOptions,
-    RoutingOverride, MAX_ARRIVAL_TICK, MAX_DECODE_TOKENS_PER_REQ,
+    compare_jsonl, parse_jsonl_trace, replay_jsonl, replay_jsonl_with_metrics, ErrorCode, Policy,
+    ReplayOptions, RoutingOverride, MAX_ARRIVAL_TICK, MAX_DECODE_TOKENS_PER_REQ,
+    MAX_DISAGG_TOTAL_SLOTS,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_rkv-sim");
@@ -332,4 +333,130 @@ fn tenant_stall_strict_vs_allow_oom_refusal_and_library_api_parity() {
     let cmp = compare_jsonl(&parsed, false);
     assert_eq!(cmp.exit_code, 0);
     assert!(cmp.deltas.is_some());
+}
+
+#[test]
+fn strict_replay_completes_append_then_release_under_oom_reservation() {
+    let trace = concat!(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":6,\"block_size\":1,\"aging_interval\":1,\"max_starvation_ticks\":1,\"drr_quantum_tokens\":1}\n",
+        "{\"type\":\"tenant\",\"tenant_id\":\"a\",\"weight\":1,\"hard_quota_blocks\":6,\"soft_quota_blocks\":0,\"base_priority\":0}\n",
+        "{\"type\":\"tenant\",\"tenant_id\":\"b\",\"weight\":1,\"hard_quota_blocks\":6,\"soft_quota_blocks\":0,\"base_priority\":0}\n",
+        "{\"type\":\"admit\",\"tenant_id\":\"b\",\"seq_id\":\"b\",\"tokens\":[1,2,3,4]}\n",
+        "{\"type\":\"tick\",\"count\":1}\n",
+        "{\"type\":\"admit\",\"tenant_id\":\"a\",\"seq_id\":\"a\",\"tokens\":[9,9,9,9]}\n",
+        "{\"type\":\"append\",\"tenant_id\":\"b\",\"seq_id\":\"b\",\"tokens\":[5]}\n",
+        "{\"type\":\"release\",\"tenant_id\":\"b\",\"seq_id\":\"b\"}\n",
+    );
+
+    let (rc, out, err) = run_cli(&["replay", "--trace", "-"], trace.as_bytes());
+    assert_eq!(rc, 0, "strict replay must complete: out={out} err={err}");
+    assert!(err.is_empty());
+    assert!(out.contains("\"status\":\"ok\""));
+    assert!(out.contains("\"requests_served\":4"));
+    assert!(out.contains("\"stalled_queued\":0"));
+}
+
+#[test]
+fn tenant_drain_error_reports_source_line_and_clean_local_id() {
+    let trace = concat!(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":4,\"block_size\":4}\n",
+        "{\"type\":\"tenant\",\"tenant_id\":\"b\",\"weight\":1,\"hard_quota_blocks\":4,\"soft_quota_blocks\":2,\"base_priority\":0}\n",
+        "{\"type\":\"release\",\"tenant_id\":\"b\",\"seq_id\":\"c\"}\n",
+    );
+    let (rc, out, _) = run_cli(&["replay", "--trace", "-"], trace.as_bytes());
+    assert_eq!(rc, 3);
+    assert!(out.contains("\"ERR_UNKNOWN_SEQ\""));
+    assert!(out.contains("\"line\":3"));
+    assert!(out.contains("\"cmd_index\":2"));
+    assert!(
+        !out.contains("b/c"),
+        "stdout error must not expose internal namespaced id: {out}"
+    );
+}
+
+#[test]
+fn bounded_replay_invariant_work_and_disagg_slot_footprint() {
+    // 1. Disagg 64+64 workers x 65,536 slots (8,388,608 slots) fails closed at Stage 5 numerically!
+    let disagg_oversized = concat!(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"disagg\",\"prefill_workers\":64,\"decode_workers\":64,\"prefill_capacity\":65536,\"decode_capacity\":65536,\"block_size\":1,\"chunk_token_budget\":1,\"max_decode_batch\":1}\n",
+        "{\"type\":\"request\",\"request_id\":\"r0\",\"tenant_id\":\"t\",\"arrival_tick\":0,\"priority\":0,\"prompt_tokens\":[1],\"max_decode_tokens\":0}\n",
+    );
+    let err = parse_jsonl_trace(disagg_oversized.as_bytes()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ErrInvalidDisaggConfig);
+
+    // 2. Single-mode 65,536-slot trace with 64 x 1,024-token admits + 16,300 FORK/RELEASE records:
+    // invariant verification runs ONCE at end-of-run, visiting exactly 65,536 slots and hashing
+    // each sealed block exactly once (65,536 hashes, not 2x and not 16,364x!).
+    let mut single_lines = Vec::with_capacity(16_365);
+    single_lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"single\",\"capacity\":65536,\"block_size\":1}"
+            .to_string(),
+    );
+    let zeros = vec!["0"; 1023].join(",");
+    for i in 0..64u32 {
+        single_lines.push(format!(
+            "{{\"type\":\"admit\",\"seq_id\":\"a{i}\",\"tokens\":[{},{zeros}]}}",
+            i + 1
+        ));
+    }
+    for _ in 0..8_150 {
+        single_lines
+            .push("{\"type\":\"fork\",\"src_seq_id\":\"a0\",\"dst_seq_id\":\"b\"}".to_string());
+        single_lines.push("{\"type\":\"release\",\"seq_id\":\"b\"}".to_string());
+    }
+    let single_trace = single_lines.join("\n") + "\n";
+    assert!(single_trace.len() < 1_048_576);
+    let parsed_single = parse_jsonl_trace(single_trace.as_bytes()).expect("parse single");
+    let (out_single, m_single) =
+        replay_jsonl_with_metrics(&parsed_single, &ReplayOptions::default())
+            .expect("replay single");
+    assert_eq!(out_single.exit_code(), 0);
+    assert_eq!(m_single.invariant_checks, 1);
+    assert_eq!(m_single.invariant_slots_visited, 65_536);
+    assert_eq!(m_single.invariant_hashes_verified, 65_536);
+
+    // 3. Disagg at maximum allowed total slot footprint (64+64 workers x 2,048 = 262,144 slots)
+    // with 16,382 bare tick records runs exactly 1 end-of-run invariant check!
+    let mut disagg_lines = Vec::with_capacity(16_384);
+    disagg_lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"disagg\",\"prefill_workers\":64,\"decode_workers\":64,\"prefill_capacity\":2048,\"decode_capacity\":2048,\"block_size\":1,\"chunk_token_budget\":1,\"max_decode_batch\":1}"
+            .to_string(),
+    );
+    disagg_lines.push(
+        "{\"type\":\"request\",\"request_id\":\"r0\",\"tenant_id\":\"t\",\"arrival_tick\":0,\"priority\":0,\"prompt_tokens\":[1],\"max_decode_tokens\":0}"
+            .to_string(),
+    );
+    for _ in 0..16_382 {
+        disagg_lines.push("{\"type\":\"tick\"}".to_string());
+    }
+    let disagg_trace = disagg_lines.join("\n") + "\n";
+    assert!(disagg_trace.len() < 1_048_576);
+    let parsed_disagg = parse_jsonl_trace(disagg_trace.as_bytes()).expect("parse disagg");
+    let (out_disagg, m_disagg) =
+        replay_jsonl_with_metrics(&parsed_disagg, &ReplayOptions::default())
+            .expect("replay disagg");
+    assert_eq!(out_disagg.exit_code(), 0);
+    assert_eq!(m_disagg.invariant_checks, 1);
+    assert_eq!(
+        m_disagg.invariant_slots_visited,
+        MAX_DISAGG_TOTAL_SLOTS as u64
+    );
+
+    // 4. Tenant mode at capacity 65,536 with 1,000 bare tick records runs exactly 1 invariant check!
+    let mut tenant_lines = Vec::with_capacity(1_001);
+    tenant_lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":65536,\"block_size\":1}"
+            .to_string(),
+    );
+    for _ in 0..1_000 {
+        tenant_lines.push("{\"type\":\"tick\"}".to_string());
+    }
+    let tenant_trace = tenant_lines.join("\n") + "\n";
+    let parsed_tenant = parse_jsonl_trace(tenant_trace.as_bytes()).expect("parse tenant");
+    let (out_tenant, m_tenant) =
+        replay_jsonl_with_metrics(&parsed_tenant, &ReplayOptions::default())
+            .expect("replay tenant");
+    assert_eq!(out_tenant.exit_code(), 0);
+    assert_eq!(m_tenant.invariant_checks, 1);
+    assert_eq!(m_tenant.invariant_slots_visited, 65_536);
 }

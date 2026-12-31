@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::error::{ErrorCode, InvariantError, SchedError};
 use crate::grammar::{is_valid_id, Command, MAX_TOKENS_PER_CMD};
 use crate::model::{BlockId, Policy, StepOutcome};
-use crate::scheduler::Scheduler;
+use crate::scheduler::{InvariantWork, Scheduler};
 
 pub const MAX_TENANTS: usize = 256;
 pub const MAX_QUEUED_REQUESTS: usize = 4_096;
@@ -108,7 +108,7 @@ impl Default for FairShareConfig {
 }
 
 impl FairShareConfig {
-    fn validate(&self) -> Result<(), SchedError> {
+    pub fn validate(&self) -> Result<(), SchedError> {
         if !(1..=MAX_AGING_INTERVAL).contains(&self.aging_interval) {
             return Err(SchedError::new(
                 ErrorCode::ErrInvalidTenantConfig,
@@ -142,8 +142,15 @@ impl FairShareConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockedCache {
-    Quota { tenant_version: u64 },
-    Oom { global_version: u64 },
+    Quota {
+        tenant_version: u64,
+    },
+    Oom {
+        tenant_version: u64,
+        fail_seq: u64,
+        fail_total_unpins: u64,
+        shortfall: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +161,8 @@ struct QueuedRequest {
     cost_tokens: u64,
     command: Command,
     blocked: Option<BlockedCache>,
+    source_line: Option<u32>,
+    source_cmd_index: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -342,6 +351,23 @@ fn is_allocating_command(cmd: &Command) -> bool {
     matches!(cmd, Command::Admit { .. } | Command::Append { .. })
 }
 
+fn is_freeing_command(cmd: &Command) -> bool {
+    matches!(cmd, Command::Release { .. } | Command::Unpin { .. })
+}
+
+fn sanitize_tenant_error(tid: &str, mut err: SchedError) -> SchedError {
+    let prefix = format!("{tid}/");
+    if err.message.contains(&prefix) {
+        let stripped = err.message.replace(&prefix, "");
+        if stripped.starts_with("tenant ") {
+            err.message = stripped;
+        } else {
+            err.message = format!("tenant {tid}: {stripped}");
+        }
+    }
+    err
+}
+
 fn validate_command_ids_and_tokens(cmd: &Command) -> Result<(), SchedError> {
     let check_id = |id: &str| -> Result<(), SchedError> {
         if !is_valid_id(id) {
@@ -438,11 +464,16 @@ pub struct TenantScheduler {
     fair_share: FairShareConfig,
     tenants: BTreeMap<String, TenantState>,
     block_holders: BTreeMap<BlockId, BTreeSet<String>>,
+    block_pin_seq: BTreeMap<BlockId, u64>,
     fair_share_milli: BTreeMap<String, u64>,
     tick: u64,
     next_request_id: u64,
     total_queued: usize,
-    global_capacity_version: u64,
+    oom_event_seq: u64,
+    max_oom_fail_seq: u64,
+    total_unpins: u64,
+    unpin_min_stack: Vec<(u64, u64)>,
+    last_error_source: (Option<u32>, Option<u32>),
     stats: TenantSchedulerStats,
 }
 
@@ -460,11 +491,16 @@ impl TenantScheduler {
             fair_share,
             tenants: BTreeMap::new(),
             block_holders: BTreeMap::new(),
+            block_pin_seq: BTreeMap::new(),
             fair_share_milli: BTreeMap::new(),
             tick: 0,
             next_request_id: 1,
             total_queued: 0,
-            global_capacity_version: 0,
+            oom_event_seq: 0,
+            max_oom_fail_seq: 0,
+            total_unpins: 0,
+            unpin_min_stack: Vec::new(),
+            last_error_source: (None, None),
             stats: TenantSchedulerStats::default(),
         })
     }
@@ -495,6 +531,52 @@ impl TenantScheduler {
 
     pub fn unique_pinned_blocks(&self) -> usize {
         self.block_holders.len()
+    }
+
+    /// Returns `(source_line, source_cmd_index)` for the most recent unrecoverable execution error.
+    pub fn last_error_source(&self) -> (Option<u32>, Option<u32>) {
+        self.last_error_source
+    }
+
+    /// Returns `(source_line, source_cmd_index)` for the oldest remaining queued head.
+    pub fn oldest_blocked_head_source(&self) -> (Option<u32>, Option<u32>) {
+        self.tenants
+            .values()
+            .filter_map(|t| t.queue.front())
+            .min_by_key(|req| (req.enqueued_tick, req.request_id))
+            .map_or((None, None), |req| (req.source_line, req.source_cmd_index))
+    }
+
+    fn next_oom_event_seq(&mut self) -> Result<u64, SchedError> {
+        let next = self
+            .oom_event_seq
+            .checked_add(1)
+            .ok_or_else(|| overflow_err("oom_event_seq"))?;
+        self.oom_event_seq = next;
+        Ok(next)
+    }
+
+    fn is_oom_cache_still_valid(
+        &self,
+        tenant_qver: u64,
+        cached_tv: u64,
+        fail_seq: u64,
+        fail_total_unpins: u64,
+        shortfall: u64,
+    ) -> bool {
+        if cached_tv != tenant_qver {
+            return false;
+        }
+        if self.total_unpins.saturating_sub(fail_total_unpins) < shortfall {
+            return true;
+        }
+        let idx = self
+            .unpin_min_stack
+            .partition_point(|&(unpin_seq, _)| unpin_seq <= fail_seq);
+        if idx == self.unpin_min_stack.len() {
+            return true;
+        }
+        self.unpin_min_stack[idx].1 >= fail_seq
     }
 
     pub fn register_tenant(&mut self, config: TenantConfig) -> Result<(), SchedError> {
@@ -531,6 +613,19 @@ impl TenantScheduler {
         tenant_id: &str,
         command: Command,
         priority: Option<u8>,
+    ) -> Result<u64, SchedError> {
+        self.enqueue_with_source(tenant_id, command, priority, None, None)
+    }
+
+    /// Enqueues a request into `tenant_id`'s local FIFO queue while retaining optional trace
+    /// source metadata (`source_line`, `source_cmd_index`) for structured error reporting.
+    pub fn enqueue_with_source(
+        &mut self,
+        tenant_id: &str,
+        command: Command,
+        priority: Option<u8>,
+        source_line: Option<u32>,
+        source_cmd_index: Option<u32>,
     ) -> Result<u64, SchedError> {
         let Some(tenant) = self.tenants.get(tenant_id) else {
             return Err(SchedError::new(
@@ -598,6 +693,8 @@ impl TenantScheduler {
             cost_tokens,
             command,
             blocked: None,
+            source_line,
+            source_cmd_index,
         });
         Ok(req_id)
     }
@@ -696,14 +793,17 @@ impl TenantScheduler {
     /// Ranking uses two bands:
     /// - Guarded band (`wait >= max_starvation_ticks`): ordered by least-recently-served tenant
     ///   `(last_served_tick ASC, enqueued_tick ASC, request_id ASC, tenant_id ASC)` so each other
-    ///   tenant receives at most one guarded turn ahead of a waiting head, bounding feasible head
-    ///   wait to `max_starvation_ticks + (tenant_count - 1)` ticks.
+    ///   tenant receives at most one guarded turn ahead of a waiting head. When all queued heads
+    ///   are feasible without capacity contention, head wait is bounded by
+    ///   `max_starvation_ticks + (tenant_count - 1)` ticks (plus any freeing/bypass ticks under
+    ///   OOM reservation contention).
     /// - Normal band (`wait < max_starvation_ticks`): priority-aged effective priority, soft-quota
     ///   headroom, DRR deficit readiness and balance, then age and deterministic IDs.
     ///
     /// Priority strictly dominates DRR; proportional weighted DRR fair share applies among
     /// competing tenants within the same effective-priority band.
     pub fn schedule_tick(&mut self) -> Result<TickOutcome, SchedError> {
+        self.last_error_source = (None, None);
         let next_tick = self
             .tick
             .checked_add(1)
@@ -768,18 +868,19 @@ impl TenantScheduler {
 
         guarded.sort();
 
-        // Top guarded key (used for OOM reservation and stall-overtake detection).
-        let top_guarded_key = guarded.first().cloned();
-        let top_guarded_tid = top_guarded_key.as_ref().map(|k| k.3.clone());
+        // Top guarded tenant (activates OOM reservation when OOM-deferred).
+        let top_guarded_tid = guarded.first().map(|k| k.3.clone());
 
         let mut oom_reservation_active = false;
         let mut tick_res_def: u64 = 0;
         let mut tick_quota_def: u64 = 0;
         let mut tick_oom_def: u64 = 0;
+        let mut reservation_skipped: Vec<(String, bool)> = Vec::new();
 
         // Pass 1: Evaluate Band 1 (guarded) candidates in strict least-recently-served + age order.
         for (_, _, _, tid) in &guarded {
             let is_top_guarded = top_guarded_tid.as_deref() == Some(tid.as_str());
+            let prev_res_def = tick_res_def;
             if let Some(served) = self.evaluate_candidate(
                 tid,
                 true,
@@ -798,6 +899,9 @@ impl TenantScheduler {
                     oom_deferrals: tick_oom_def,
                     stalled: false,
                 });
+            }
+            if tick_res_def > prev_res_def {
+                reservation_skipped.push((tid.clone(), true));
             }
         }
 
@@ -835,6 +939,7 @@ impl TenantScheduler {
             normal_ranked.sort();
 
             for key in &normal_ranked {
+                let prev_res_def = tick_res_def;
                 if let Some(served) = self.evaluate_candidate(
                     &key.tenant_id,
                     false,
@@ -854,36 +959,58 @@ impl TenantScheduler {
                         stalled: false,
                     });
                 }
+                if tick_res_def > prev_res_def {
+                    reservation_skipped.push((key.tenant_id.clone(), false));
+                }
             }
         }
 
-        // Zero requests committed on this tick with non-empty queues.
-        // Determine whether any normal-band tenant can overtake `top_guarded` upon aging into Band 1.
-        let can_normal_overtake_top_guarded = if oom_reservation_active {
-            if let Some(ref tg_key) = top_guarded_key {
-                self.tenants.iter().any(|(tid, t)| {
-                    if let Some(head) = t.queue.front() {
-                        let wait = self.tick.saturating_sub(head.enqueued_tick);
-                        if wait < self.fair_share.max_starvation_ticks {
-                            let future_key = (
-                                t.last_served_tick,
-                                head.enqueued_tick,
-                                head.request_id,
-                                tid.clone(),
-                            );
-                            return future_key < *tg_key;
-                        }
-                    }
-                    false
-                })
-            } else {
-                false
+        // Zero-progress fallback under OOM reservation: if no non-allocating command or
+        // dependency-safe Release/Unpin bypass could run, relax the reservation for one pass over
+        // the skipped allocating heads (prioritizing tenants that have a queued Release/Unpin
+        // depending on their head, such as `[APPEND s, RELEASE s]`) so completable workloads can
+        // advance and free blocks instead of stalling.
+        if oom_reservation_active && !reservation_skipped.is_empty() {
+            let mut with_queued_free: Vec<(String, bool)> = Vec::new();
+            let mut without_queued_free: Vec<(String, bool)> = Vec::new();
+            for (tid, is_guarded) in reservation_skipped {
+                let has_free = self.tenants.get(&tid).is_some_and(|t| {
+                    t.queue
+                        .iter()
+                        .skip(1)
+                        .any(|r| is_freeing_command(&r.command))
+                });
+                if has_free {
+                    with_queued_free.push((tid, is_guarded));
+                } else {
+                    without_queued_free.push((tid, is_guarded));
+                }
             }
-        } else {
-            false
-        };
+            for (tid, is_guarded) in with_queued_free.into_iter().chain(without_queued_free) {
+                let mut relaxed_res = false;
+                if let Some(served) = self.evaluate_candidate(
+                    &tid,
+                    is_guarded,
+                    false,
+                    &mut relaxed_res,
+                    &mut tick_res_def,
+                    &mut tick_quota_def,
+                    &mut tick_oom_def,
+                )? {
+                    return Ok(TickOutcome {
+                        tick: self.tick,
+                        served: Some(served),
+                        oom_reservation_active: true,
+                        reservation_deferrals: tick_res_def,
+                        quota_deferrals: tick_quota_def,
+                        oom_deferrals: tick_oom_def,
+                        stalled: false,
+                    });
+                }
+            }
+        }
 
-        let stalled = self.total_queued > 0 && !can_normal_overtake_top_guarded;
+        let stalled = self.total_queued > 0;
 
         Ok(TickOutcome {
             tick: self.tick,
@@ -1001,9 +1128,11 @@ impl TenantScheduler {
             )
         };
 
-        // OOM capacity reservation skips lower-ranked allocating heads, and treats them as
-        // blocked for the dependency-safe Release/Unpin bypass so completable workloads
-        // never stall waiting for freed blocks.
+        // OOM capacity reservation skips lower-ranked allocating heads during the primary pass
+        // and attempts dependency-safe Release/Unpin bypasses first. If no freeing command or
+        // bypass commits on the tick, `schedule_tick` runs one relaxed fallback pass over the
+        // skipped allocating heads so dependent sequences like `[APPEND s, RELEASE s]` can make
+        // progress instead of falsely stalling.
         if *oom_reservation_active && is_allocating {
             *tick_res_def = tick_res_def
                 .checked_add(1)
@@ -1022,8 +1151,9 @@ impl TenantScheduler {
             return self.try_dependency_safe_bypass(tid, is_guarded);
         }
 
-        // Memoized blocked-head short-circuit (avoids repeated O(tokens) trial ingests when
-        // neither the tenant's own quota state nor global capacity has freed blocks).
+        // Memoized blocked-head short-circuit: skips redundant trial ingests when neither the
+        // tenant's quota state nor pre-existing pinned blocks / shortfall capacity can unblock
+        // this head.
         match cached_block {
             Some(BlockedCache::Quota { tenant_version }) if tenant_version == tenant_qver => {
                 self.stats.memoized_skips = self
@@ -1034,8 +1164,18 @@ impl TenantScheduler {
                 self.record_quota_deferral(tid, tick_quota_def)?;
                 return self.try_dependency_safe_bypass(tid, is_guarded);
             }
-            Some(BlockedCache::Oom { global_version })
-                if global_version == self.global_capacity_version =>
+            Some(BlockedCache::Oom {
+                tenant_version,
+                fail_seq,
+                fail_total_unpins,
+                shortfall,
+            }) if self.is_oom_cache_still_valid(
+                tenant_qver,
+                tenant_version,
+                fail_seq,
+                fail_total_unpins,
+                shortfall,
+            ) =>
             {
                 self.stats.memoized_skips = self
                     .stats
@@ -1051,12 +1191,14 @@ impl TenantScheduler {
             _ => {}
         }
 
-        let cmd = self.tenants[tid]
-            .queue
-            .front()
-            .expect("head")
-            .command
-            .clone();
+        let (cmd, src_line, src_cmd_idx) = {
+            let head = self.tenants[tid].queue.front().expect("head");
+            (
+                head.command.clone(),
+                head.source_line,
+                head.source_cmd_index,
+            )
+        };
         if is_allocating {
             self.stats.trial_ingests = self
                 .stats
@@ -1070,7 +1212,7 @@ impl TenantScheduler {
                 let served = self.finalize_served(tid, 0, is_guarded, false, step)?;
                 Ok(Some(served))
             }
-            Err(err) if err.code == ErrorCode::ErrQuotaExceeded => {
+            Err((err, _)) if err.code == ErrorCode::ErrQuotaExceeded => {
                 if let Some(head) = self.tenants.get_mut(tid).and_then(|t| t.queue.front_mut()) {
                     head.blocked = Some(BlockedCache::Quota {
                         tenant_version: tenant_qver,
@@ -1079,11 +1221,18 @@ impl TenantScheduler {
                 self.record_quota_deferral(tid, tick_quota_def)?;
                 self.try_dependency_safe_bypass(tid, is_guarded)
             }
-            Err(err) if err.code == ErrorCode::ErrOomAllPinned => {
-                let gver = self.global_capacity_version;
+            Err((err, shortfall)) if err.code == ErrorCode::ErrOomAllPinned => {
+                let fail_seq = self.next_oom_event_seq()?;
+                if fail_seq > self.max_oom_fail_seq {
+                    self.max_oom_fail_seq = fail_seq;
+                }
+                let fail_total_unpins = self.total_unpins;
                 if let Some(head) = self.tenants.get_mut(tid).and_then(|t| t.queue.front_mut()) {
                     head.blocked = Some(BlockedCache::Oom {
-                        global_version: gver,
+                        tenant_version: tenant_qver,
+                        fail_seq,
+                        fail_total_unpins,
+                        shortfall: shortfall.max(1),
                     });
                 }
                 self.record_oom_deferral(tid, tick_oom_def)?;
@@ -1092,7 +1241,10 @@ impl TenantScheduler {
                 }
                 self.try_dependency_safe_bypass(tid, is_guarded)
             }
-            Err(err) => Err(err),
+            Err((err, _)) => {
+                self.last_error_source = (src_line, src_cmd_idx);
+                Err(err)
+            }
         }
     }
 
@@ -1179,23 +1331,37 @@ impl TenantScheduler {
         let Some(idx) = self.find_dependency_safe_bypass_index(tid) else {
             return Ok(None);
         };
-        let cmd = self.tenants[tid].queue[idx].command.clone();
-        let step = self.try_execute_command(tid, &cmd)?;
+        let (cmd, src_line, src_cmd_idx) = {
+            let req = &self.tenants[tid].queue[idx];
+            (req.command.clone(), req.source_line, req.source_cmd_index)
+        };
+        let step = match self.try_execute_command(tid, &cmd) {
+            Ok(s) => s,
+            Err((err, _)) => {
+                self.last_error_source = (src_line, src_cmd_idx);
+                return Err(err);
+            }
+        };
         let served = self.finalize_served(tid, idx, is_guarded, true, step)?;
         Ok(Some(served))
     }
 
     /// Executes `cmd` for `tid` against the underlying [`Scheduler`] using `apply_checked`
     /// (zero duplicated ingest logic; full transactional rollback on quota failure or OOM).
-    fn try_execute_command(&mut self, tid: &str, cmd: &Command) -> Result<StepOutcome, SchedError> {
-        let prev_blocks_freed = self.scheduler.stats().blocks_freed;
-
+    fn try_execute_command(
+        &mut self,
+        tid: &str,
+        cmd: &Command,
+    ) -> Result<StepOutcome, (SchedError, u64)> {
         // Enforce explicit lease ownership on UNPIN prior to invoking Scheduler.
         if let Command::Unpin { lease_id } = cmd {
             if !self.tenants[tid].active_leases.contains_key(lease_id) {
-                return Err(SchedError::new(
-                    ErrorCode::ErrUnknownLease,
-                    format!("tenant {tid} does not own active lease {lease_id}"),
+                return Err((
+                    SchedError::new(
+                        ErrorCode::ErrUnknownLease,
+                        format!("tenant {tid} does not own active lease {lease_id}"),
+                    ),
+                    1,
                 ));
             }
         }
@@ -1207,59 +1373,65 @@ impl TenantScheduler {
             Command::Admit { seq_id, .. } => {
                 let ns_seq = namespaced_id(tid, seq_id);
                 let existing_pinned = &self.tenants[tid].pinned_blocks;
-                self.scheduler.apply_checked(&ns_cmd, false, |sched| {
-                    let mut added = BTreeSet::new();
-                    sched.collect_seq_pinned_into(&ns_seq, &mut added);
-                    let mut extra = 0usize;
-                    for bid in &added {
-                        if !existing_pinned.contains(bid) {
-                            extra += 1;
+                self.scheduler
+                    .apply_checked_with_oom_shortfall(&ns_cmd, false, |sched| {
+                        let mut added = BTreeSet::new();
+                        sched.collect_seq_pinned_into(&ns_seq, &mut added);
+                        let mut extra = 0usize;
+                        for bid in &added {
+                            if !existing_pinned.contains(bid) {
+                                extra += 1;
+                            }
                         }
-                    }
-                    let total = existing_pinned.len() + extra;
-                    if total > hard_quota {
-                        return Err(SchedError::new(
-                            ErrorCode::ErrQuotaExceeded,
-                            format!(
-                                "tenant {tid} hard quota exceeded ({total} > {hard_quota} blocks)"
-                            ),
-                        ));
-                    }
-                    Ok(())
-                })?
+                        let total = existing_pinned.len() + extra;
+                        if total > hard_quota {
+                            return Err(SchedError::new(
+                                ErrorCode::ErrQuotaExceeded,
+                                format!(
+                                    "tenant {tid} hard quota exceeded ({total} > {hard_quota} blocks)"
+                                ),
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|(e, sf)| (sanitize_tenant_error(tid, e), sf))?
             }
             Command::Append { .. } => {
                 let active_seqs = &self.tenants[tid].active_seqs;
                 let active_leases = &self.tenants[tid].active_leases;
-                self.scheduler.apply_checked(&ns_cmd, false, |sched| {
-                    let mut candidate = BTreeSet::new();
-                    for local_s in active_seqs {
-                        let ns_s = namespaced_id(tid, local_s);
-                        sched.collect_seq_pinned_into(&ns_s, &mut candidate);
-                    }
-                    for &tip in active_leases.values() {
-                        sched.collect_ancestor_chain_into(tip, &mut candidate);
-                    }
-                    if candidate.len() > hard_quota {
-                        return Err(SchedError::new(
-                            ErrorCode::ErrQuotaExceeded,
-                            format!(
-                                "tenant {tid} hard quota exceeded ({} > {hard_quota} blocks)",
-                                candidate.len()
-                            ),
-                        ));
-                    }
-                    Ok(())
-                })?
+                self.scheduler
+                    .apply_checked_with_oom_shortfall(&ns_cmd, false, |sched| {
+                        let mut candidate = BTreeSet::new();
+                        for local_s in active_seqs {
+                            let ns_s = namespaced_id(tid, local_s);
+                            sched.collect_seq_pinned_into(&ns_s, &mut candidate);
+                        }
+                        for &tip in active_leases.values() {
+                            sched.collect_ancestor_chain_into(tip, &mut candidate);
+                        }
+                        if candidate.len() > hard_quota {
+                            return Err(SchedError::new(
+                                ErrorCode::ErrQuotaExceeded,
+                                format!(
+                                    "tenant {tid} hard quota exceeded ({} > {hard_quota} blocks)",
+                                    candidate.len()
+                                ),
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|(e, sf)| (sanitize_tenant_error(tid, e), sf))?
             }
             Command::Fork { .. }
             | Command::Pin { .. }
             | Command::Unpin { .. }
-            | Command::Release { .. } => self.scheduler.apply(&ns_cmd, false)?,
+            | Command::Release { .. } => self
+                .scheduler
+                .apply(&ns_cmd, false)
+                .map_err(|e| (sanitize_tenant_error(tid, e), 1))?,
         };
 
         // Update tenant active handles and incremental block attribution after commit.
-        let freed_handle = matches!(cmd, Command::Release { .. } | Command::Unpin { .. });
         {
             let t = self.tenants.get_mut(tid).expect("tenant exists");
             match cmd {
@@ -1286,17 +1458,10 @@ impl TenantScheduler {
             t.quota_version = t
                 .quota_version
                 .checked_add(1)
-                .ok_or_else(|| overflow_err("tenant.quota_version"))?;
+                .ok_or_else(|| (overflow_err("tenant.quota_version"), 1))?;
         }
 
-        self.refresh_tenant_attribution(tid)?;
-
-        if freed_handle || self.scheduler.stats().blocks_freed > prev_blocks_freed {
-            self.global_capacity_version = self
-                .global_capacity_version
-                .checked_add(1)
-                .ok_or_else(|| overflow_err("global_capacity_version"))?;
-        }
+        self.refresh_tenant_attribution(tid).map_err(|e| (e, 1))?;
 
         Ok(step)
     }
@@ -1323,25 +1488,56 @@ impl TenantScheduler {
 
         // Remove blocks no longer pinned by `tid`.
         for bid in old_pinned.difference(&new_pinned) {
+            let mut became_unpinned = false;
             if let Some(holders) = self.block_holders.get_mut(bid) {
                 adjust_block_fair_share(holders, &mut self.fair_share_milli, false)?;
                 holders.remove(tid);
                 if holders.is_empty() {
                     self.block_holders.remove(bid);
+                    became_unpinned = true;
                 } else {
                     adjust_block_fair_share(holders, &mut self.fair_share_milli, true)?;
+                }
+            }
+            if became_unpinned {
+                self.total_unpins = self
+                    .total_unpins
+                    .checked_add(1)
+                    .ok_or_else(|| overflow_err("total_unpins"))?;
+                let origin_seq = self.block_pin_seq.remove(bid).unwrap_or(0);
+                // Only record unpins whose pin predated at least one cached OOM failure;
+                // post-failure churn cannot invalidate any current or future OOM cache entry.
+                if origin_seq < self.max_oom_fail_seq {
+                    let unpin_seq = self.next_oom_event_seq()?;
+                    while let Some(&(_, last_origin)) = self.unpin_min_stack.last() {
+                        if last_origin >= origin_seq {
+                            self.unpin_min_stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.unpin_min_stack.push((unpin_seq, origin_seq));
                 }
             }
         }
 
         // Add newly pinned blocks for `tid`.
         for bid in new_pinned.difference(&old_pinned) {
-            let holders = self.block_holders.entry(*bid).or_default();
-            if !holders.is_empty() {
-                adjust_block_fair_share(holders, &mut self.fair_share_milli, false)?;
+            let mut became_pinned = false;
+            {
+                let holders = self.block_holders.entry(*bid).or_default();
+                if holders.is_empty() {
+                    became_pinned = true;
+                } else {
+                    adjust_block_fair_share(holders, &mut self.fair_share_milli, false)?;
+                }
+                holders.insert(tid.to_string());
+                adjust_block_fair_share(holders, &mut self.fair_share_milli, true)?;
             }
-            holders.insert(tid.to_string());
-            adjust_block_fair_share(holders, &mut self.fair_share_milli, true)?;
+            if became_pinned {
+                let pin_seq = self.next_oom_event_seq()?;
+                self.block_pin_seq.insert(*bid, pin_seq);
+            }
         }
 
         Ok(())
@@ -1448,7 +1644,13 @@ impl TenantScheduler {
     /// bijections, complete pin attribution (both sequences and leases), hard-quota compliance,
     /// and exact integer proportional fair-share conservation.
     pub fn check_invariants(&self) -> Result<(), InvariantError> {
-        self.scheduler.check_invariants()?;
+        self.check_invariants_with_work().map(|_| ())
+    }
+
+    /// Same as [`TenantScheduler::check_invariants`], returning deterministic work counters from
+    /// the underlying [`Scheduler`] scan.
+    pub fn check_invariants_with_work(&self) -> Result<InvariantWork, InvariantError> {
+        let work = self.scheduler.check_invariants_with_work()?;
 
         if self.tenants.len() > MAX_TENANTS {
             return Err(InvariantError::new("tenant count exceeds MAX_TENANTS"));
@@ -1598,6 +1800,6 @@ impl TenantScheduler {
             ));
         }
 
-        Ok(())
+        Ok(work)
     }
 }
