@@ -444,6 +444,65 @@ impl Scheduler {
         }
     }
 
+    /// Deepest chain block that ingesting `tokens` (into `append_seq`, or a fresh sequence) would
+    /// hit while it is already pinned; pinned hits always form a prefix of the walked chain.
+    pub(crate) fn deepest_pinned_chain_hit(
+        &self,
+        append_seq: Option<&str>,
+        tokens: &[TokenId],
+    ) -> Option<BlockId> {
+        let bs = self.block_size as usize;
+        let is_pinned_sealed =
+            |c: BlockId| matches!(&self.slots[c as usize], Slot::Sealed(b) if b.is_pinned());
+        let mut offset = 0usize;
+        let mut cur_tip: Option<BlockId> = None;
+        let mut deepest = None;
+
+        if let Some(sid) = append_seq {
+            let h = self.seqs.get(sid)?;
+            cur_tip = h.tip;
+            if let Some(tid) = h.tail {
+                let Slot::Partial(p) = &self.slots[tid as usize] else {
+                    return None;
+                };
+                if p.tokens.len() + tokens.len() < bs {
+                    return None;
+                }
+                let need = bs - p.tokens.len();
+                let mut full = Vec::with_capacity(bs);
+                full.extend_from_slice(&p.tokens);
+                full.extend_from_slice(&tokens[..need]);
+                let (ph, _) = self.parent_hash_and_depth(cur_tip).ok()?;
+                let th = chain_hash(&ph, self.block_size, &full);
+                match self.find_reachable_child(cur_tip, th, &full) {
+                    Some(c) if is_pinned_sealed(c) => {
+                        deepest = Some(c);
+                        cur_tip = Some(c);
+                    }
+                    _ => return None,
+                }
+                offset = need;
+            }
+        }
+
+        while tokens.len() - offset >= bs {
+            let chunk = &tokens[offset..offset + bs];
+            let Ok((ph, _)) = self.parent_hash_and_depth(cur_tip) else {
+                break;
+            };
+            let th = chain_hash(&ph, self.block_size, chunk);
+            match self.find_reachable_child(cur_tip, th, chunk) {
+                Some(c) if is_pinned_sealed(c) => {
+                    deepest = Some(c);
+                    cur_tip = Some(c);
+                }
+                _ => break,
+            }
+            offset += bs;
+        }
+        deepest
+    }
+
     fn inc_reachable_hash(&mut self, hash: ChainHash) {
         let count = self.reachable_hash_counts.entry(hash).or_insert(0);
         *count += 1;

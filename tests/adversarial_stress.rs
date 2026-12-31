@@ -746,6 +746,94 @@ fn p6_adversarial_jsonl_and_anti_dos_mutation_fuzzing() {
 }
 
 #[test]
+fn overlapping_pin_churn_bounds_quota_memo_trial_ingests_on_one_mib_trace() {
+    // Reproduces the 1,048,516-byte overlapping-churn quota storm:
+    // Holder `h` pins a 999-block chain; 80 priority-7 tenants each hold 1 private block and queue
+    // a 1,000-token ADMIT sharing `h`'s 999-block prefix (needing 1 free slot, failing hard quota
+    // 1,000 with 1,001 blocks); priority-0 tenant `c` alternates `ADMIT k(i+1)` before `RELEASE k(i)`
+    // for 7,365 pairs so every release unpins a block pinned prior to the blocked heads' trial.
+    // Chain-scoped quota memoization must try each blocked head ONCE (7,528 total trials) instead
+    // of re-running 589,200 redundant 1,000-token trial ingests.
+    let nx: usize = 80;
+    let pairs: usize = 7_365;
+    let capacity = 999 + nx + 5;
+    let mut lines = Vec::with_capacity(15_000);
+    lines.push(format!(
+        "{{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":{capacity},\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}}"
+    ));
+    lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"h\",\"weight\":1,\"hard_quota_blocks\":999,\"soft_quota_blocks\":0,\"base_priority\":7}"
+            .to_string(),
+    );
+    lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"c\",\"weight\":1,\"hard_quota_blocks\":3,\"soft_quota_blocks\":0,\"base_priority\":0}"
+            .to_string(),
+    );
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1000,\"soft_quota_blocks\":0,\"base_priority\":7}}"
+        ));
+    }
+    let zeros_999 = vec!["0"; 999].join(",");
+    lines.push(format!(
+        "{{\"type\":\"admit\",\"tenant_id\":\"h\",\"seq_id\":\"h\",\"tokens\":[{zeros_999}]}}"
+    ));
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"o\",\"tokens\":[{}]}}",
+            100_000 + i
+        ));
+    }
+    lines.push(
+        "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k0\",\"tokens\":[7]}".to_string(),
+    );
+    lines.push(
+        "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k1\",\"tokens\":[8]}".to_string(),
+    );
+    lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", nx + 3));
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_999},1]}}"
+        ));
+    }
+    lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+
+    let mut start = 1usize;
+    while start <= pairs {
+        let n = 2_000usize.min(pairs + 1 - start);
+        for i in start..start + n {
+            lines.push(format!(
+                "{{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k{}\",\"tokens\":[{}]}}",
+                i + 1,
+                1_000 + i
+            ));
+            lines.push(format!(
+                "{{\"type\":\"release\",\"tenant_id\":\"c\",\"seq_id\":\"k{i}\"}}"
+            ));
+        }
+        lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", 2 * n));
+        start += 2_000;
+    }
+
+    let trace = lines.join("\n") + "\n";
+    assert_eq!(trace.len(), 1_048_516);
+    assert!(trace.len() <= 1_048_576);
+
+    let parsed = parse_jsonl_trace(trace.as_bytes()).expect("parse overlapping-churn quota storm");
+    let out = replay_jsonl(&parsed, &ReplayOptions::default()).expect("replay quota storm");
+    assert_eq!(out.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrQuotaExceeded);
+        // 1 (h) + 80 (x0..x79 holds) + 2 (k0, k1) + 80 (x0..x79 tried once) + 7,365 (c admits) = 7,528.
+        assert_eq!(t.tenant_stats.trial_ingests, (3 + 2 * nx + pairs) as u64);
+        assert!(t.tenant_stats.memoized_skips >= (nx * 2 * pairs) as u64);
+        assert_eq!(t.stalled_queued, nx);
+    } else {
+        panic!("expected tenant replay outcome for overlapping-churn quota storm");
+    }
+}
+
+#[test]
 fn p7_negative_control_property_discriminators() {
     // 1. Disabled aging (max_starvation_ticks >> workload horizon): priority-0 victim waits
     // strictly longer than the tight guarded bound under priority-7 backlog.
