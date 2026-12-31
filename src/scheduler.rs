@@ -435,6 +435,15 @@ impl Scheduler {
         free.saturating_add(unpinned)
     }
 
+    /// Returns `(tokens_len, cow_refs)` for `seq_id`'s current partial tail block, if present.
+    pub(crate) fn seq_tail_info(&self, seq_id: &str) -> Option<(usize, u32)> {
+        let tid = self.seqs.get(seq_id)?.tail?;
+        match self.slots.get(tid as usize)? {
+            Slot::Partial(p) => Some((p.tokens.len(), p.cow_refs)),
+            _ => None,
+        }
+    }
+
     fn inc_reachable_hash(&mut self, hash: ChainHash) {
         let count = self.reachable_hash_counts.entry(hash).or_insert(0);
         *count += 1;

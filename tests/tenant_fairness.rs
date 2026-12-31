@@ -1174,3 +1174,101 @@ fn runtime_error_messages_do_not_expose_internal_namespaced_ids() {
     assert!(err.message.contains("missing_seq"));
     assert_eq!(ts.last_error_source(), (Some(42), Some(7)));
 }
+
+#[test]
+fn quota_memo_never_masks_oom_classification_or_suppresses_oom_reservation() {
+    // 1. Direct TenantScheduler check: tenant `a` is top-guarded and initially fails hard quota
+    // while free slots exist, then tenant `b` fills the remaining capacity so `a`'s head is now
+    // OOM-blocked. Evaluating `a` MUST re-classify as OOM, activate OOM reservation, and report
+    // `oom_blocked = 1, quota_blocked = 0` on stall.
+    let mut ts = TenantScheduler::new(
+        6,
+        1,
+        Policy::PrefixLru,
+        FairShareConfig {
+            aging_interval: 1,
+            max_starvation_ticks: 2,
+            drr_quantum_tokens: 4,
+        },
+    )
+    .expect("new");
+    ts.register_tenant(TenantConfig {
+        tenant_id: "a".to_string(),
+        weight: 1,
+        hard_quota_blocks: 3,
+        soft_quota_blocks: 0,
+        base_priority: 0,
+    })
+    .unwrap();
+    ts.register_tenant(TenantConfig {
+        tenant_id: "b".to_string(),
+        weight: 1,
+        hard_quota_blocks: 6,
+        soft_quota_blocks: 0,
+        base_priority: 0,
+    })
+    .unwrap();
+
+    ts.enqueue("a", admit("a1", vec![1]), None).unwrap();
+    ts.schedule_tick().unwrap();
+
+    // `a2` needs 3 blocks (4 total > hard_quota 3), while 5 free slots exist -> Quota-blocked.
+    ts.enqueue("a", admit("a2", vec![2, 3, 4]), None).unwrap();
+    let t_quota = ts.schedule_tick().unwrap();
+    assert!(t_quota.served.is_none());
+    assert_eq!(t_quota.quota_deferrals, 1);
+    assert_eq!(t_quota.oom_deferrals, 0);
+    assert!(!t_quota.oom_reservation_active);
+
+    // `b1` pins the remaining 5 blocks; pool is now 6/6 pinned (0 free/unpinned).
+    ts.enqueue("b", admit("b1", vec![7, 8, 9, 10, 11]), None)
+        .unwrap();
+    let t_b = ts.schedule_tick().unwrap();
+    assert_eq!(t_b.served.unwrap().tenant_id, "b");
+
+    // Next tick: `a2` has waited >= max_starvation_ticks (top guarded) and pool is full.
+    // Quota memo MUST NOT mask OOM or suppress reservation activation.
+    let t_oom = ts.schedule_tick().unwrap();
+    assert!(t_oom.served.is_none());
+    assert!(t_oom.stalled);
+    assert!(t_oom.oom_reservation_active);
+    assert_eq!(t_oom.oom_deferrals, 1);
+    assert_eq!(t_oom.quota_deferrals, 0);
+
+    let drain = ts.drain(4).unwrap();
+    assert!(matches!(
+        drain,
+        DrainStatus::Stalled {
+            remaining_queued: 1,
+            quota_blocked: 0,
+            oom_blocked: 1,
+            ..
+        }
+    ));
+    ts.check_invariants().expect("inv");
+
+    // 2. Exact JSONL replay reproduction: strict replay MUST report ERR_OOM_ALL_PINNED (exit 3),
+    // never ERR_QUOTA_EXCEEDED.
+    let trace = concat!(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":6,\"block_size\":1}\n",
+        "{\"type\":\"tenant\",\"tenant_id\":\"a\",\"weight\":1,\"hard_quota_blocks\":3,\"soft_quota_blocks\":0,\"base_priority\":0}\n",
+        "{\"type\":\"tenant\",\"tenant_id\":\"b\",\"weight\":1,\"hard_quota_blocks\":6,\"soft_quota_blocks\":0,\"base_priority\":0}\n",
+        "{\"type\":\"admit\",\"tenant_id\":\"a\",\"seq_id\":\"a1\",\"tokens\":[1]}\n",
+        "{\"type\":\"tick\"}\n",
+        "{\"type\":\"admit\",\"tenant_id\":\"a\",\"seq_id\":\"a2\",\"tokens\":[2,3,4]}\n",
+        "{\"type\":\"tick\"}\n",
+        "{\"type\":\"admit\",\"tenant_id\":\"b\",\"seq_id\":\"b1\",\"tokens\":[7,8,9,10,11]}\n",
+    );
+    let parsed = radix_kv_scheduler::parse_jsonl_trace(trace.as_bytes()).expect("parse trace");
+    let out =
+        radix_kv_scheduler::replay_jsonl(&parsed, &radix_kv_scheduler::ReplayOptions::default())
+            .expect("replay trace");
+    assert_eq!(out.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out {
+        let err = t.error.expect("expected OOM stall error");
+        assert_eq!(err.code, ErrorCode::ErrOomAllPinned);
+        assert_eq!(t.stalled_queued, 1);
+    } else {
+        panic!("expected tenant replay outcome");
+    }
+}
