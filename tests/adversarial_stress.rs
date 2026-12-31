@@ -8,6 +8,7 @@ use radix_kv_scheduler::{
     FairShareConfig, FlatOracle, OffloadPolicy, Policy, ReplayOptions, RoutingStrategy, Scheduler,
     SplitMix64, TenantConfig, TenantScheduler, TenantWorkloadStep, TierInclusion, TierLatencyModel,
     TieredConfig, TieredKvCache, MAX_ARRIVAL_TICK, MAX_DECODE_TOKENS_PER_REQ,
+    MAX_TRIAL_WALKED_TOKENS,
 };
 
 #[test]
@@ -827,9 +828,349 @@ fn overlapping_pin_churn_bounds_quota_memo_trial_ingests_on_one_mib_trace() {
         // 1 (h) + 80 (x0..x79 holds) + 2 (k0, k1) + 80 (x0..x79 tried once) + 7,365 (c admits) = 7,528.
         assert_eq!(t.tenant_stats.trial_ingests, (3 + 2 * nx + pairs) as u64);
         assert!(t.tenant_stats.memoized_skips >= (nx * 2 * pairs) as u64);
+        assert!(t.tenant_stats.trial_walked_tokens < 200_000);
         assert_eq!(t.stalled_queued, nx);
     } else {
         panic!("expected tenant replay outcome for overlapping-churn quota storm");
+    }
+}
+
+#[test]
+fn shared_prefix_flap_churn_stays_memo_bounded_on_one_mib_trace() {
+    // 231 quota-blocked heads sharing a 999-block prefix whose deepest block X is repeatedly
+    // unpinned and re-pinned between head evaluations across 2,635 cycles (<= 1 MiB).
+    // Chain-hash-aware quota memoization keeps every blocked head on a single trial ingest.
+    let nx: usize = 231;
+    let cycles: usize = 2_635;
+    let capacity = 999 + nx + 3;
+    let mut lines = Vec::with_capacity(11_500);
+    lines.push(format!(
+        "{{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":{capacity},\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}}"
+    ));
+    lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"c\",\"weight\":1,\"hard_quota_blocks\":999,\"soft_quota_blocks\":0,\"base_priority\":7}"
+            .to_string(),
+    );
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1000,\"soft_quota_blocks\":0,\"base_priority\":0}}"
+        ));
+    }
+    let zeros_998 = vec!["0"; 998].join(",");
+    lines.push(format!(
+        "{{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"b\",\"tokens\":[{zeros_998}]}}"
+    ));
+    lines.push(
+        "{\"type\":\"fork\",\"tenant_id\":\"c\",\"src_seq_id\":\"b\",\"dst_seq_id\":\"s\"}"
+            .to_string(),
+    );
+    lines.push(
+        "{\"type\":\"append\",\"tenant_id\":\"c\",\"seq_id\":\"s\",\"tokens\":[1]}".to_string(),
+    );
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"o\",\"tokens\":[{}]}}",
+            100_000 + i
+        ));
+    }
+    lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", nx + 3));
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_998},1,2]}}"
+        ));
+    }
+    lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+
+    for _ in 0..cycles {
+        lines.push("{\"type\":\"release\",\"tenant_id\":\"c\",\"seq_id\":\"s\"}".to_string());
+        lines.push(
+            "{\"type\":\"fork\",\"tenant_id\":\"c\",\"src_seq_id\":\"b\",\"dst_seq_id\":\"s\"}"
+                .to_string(),
+        );
+        lines.push(
+            "{\"type\":\"append\",\"tenant_id\":\"c\",\"seq_id\":\"s\",\"tokens\":[1]}".to_string(),
+        );
+        lines.push("{\"type\":\"tick\",\"count\":4}".to_string());
+    }
+
+    let trace = lines.join("\n") + "\n";
+    assert!(
+        trace.len() <= 1_048_576,
+        "flap trace must stay within 1 MiB cap (len={})",
+        trace.len()
+    );
+
+    let parsed = parse_jsonl_trace(trace.as_bytes()).expect("parse flap trace");
+    let out = replay_jsonl(&parsed, &ReplayOptions::default()).expect("replay flap trace");
+    assert_eq!(out.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrQuotaExceeded);
+        assert_eq!(t.tenant_stats.trial_ingests, (2 + 2 * nx + cycles) as u64);
+        assert!(t.tenant_stats.memoized_skips >= (nx * cycles) as u64);
+        assert!(t.tenant_stats.trial_walked_tokens < 500_000);
+        assert_eq!(t.stalled_queued, nx);
+    } else {
+        panic!("expected tenant replay outcome for flap trace");
+    }
+}
+
+#[test]
+fn shrinking_shared_prefix_leases_fail_closed_under_trial_work_budget() {
+    // 255 quota-blocked heads sharing a 1,023-block chain held by 1,023 leases at depths 1..=1,023.
+    // Unpinning leases from deepest up one block per step genuinely invalidates every head's
+    // deepest pinned block on every step and must fail closed at MAX_TRIAL_WALKED_TOKENS.
+    let nx: usize = 255;
+    let depth: usize = 1_023;
+    let capacity = depth + nx + 1;
+    let mut lines = Vec::with_capacity(4_000);
+    lines.push(format!(
+        "{{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":{capacity},\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}}"
+    ));
+    lines.push(format!(
+        "{{\"type\":\"tenant\",\"tenant_id\":\"h\",\"weight\":1,\"hard_quota_blocks\":{depth},\"soft_quota_blocks\":0,\"base_priority\":0}}"
+    ));
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1024,\"soft_quota_blocks\":0,\"base_priority\":7}}"
+        ));
+    }
+
+    lines.push(
+        "{\"type\":\"admit\",\"tenant_id\":\"h\",\"seq_id\":\"s\",\"tokens\":[0]}".to_string(),
+    );
+    lines.push(
+        "{\"type\":\"pin\",\"tenant_id\":\"h\",\"lease_id\":\"l0\",\"seq_id\":\"s\"}".to_string(),
+    );
+    for k in 1..depth {
+        lines.push(
+            "{\"type\":\"append\",\"tenant_id\":\"h\",\"seq_id\":\"s\",\"tokens\":[0]}".to_string(),
+        );
+        lines.push(format!(
+            "{{\"type\":\"pin\",\"tenant_id\":\"h\",\"lease_id\":\"l{k}\",\"seq_id\":\"s\"}}"
+        ));
+    }
+    lines.push("{\"type\":\"release\",\"tenant_id\":\"h\",\"seq_id\":\"s\"}".to_string());
+    lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", 2 * depth + 1));
+
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"o\",\"tokens\":[{}]}}",
+            100_000 + i
+        ));
+    }
+    lines.push(format!("{{\"type\":\"tick\",\"count\":{nx}}}"));
+
+    let zeros_1023 = vec!["0"; depth].join(",");
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_1023},1]}}"
+        ));
+    }
+    lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+
+    for k in (0..depth).rev() {
+        lines.push(format!(
+            "{{\"type\":\"unpin\",\"tenant_id\":\"h\",\"lease_id\":\"l{k}\"}}"
+        ));
+    }
+    lines.push(format!("{{\"type\":\"tick\",\"count\":{depth}}}"));
+
+    let trace = lines.join("\n") + "\n";
+    assert!(
+        trace.len() <= 1_048_576,
+        "shrink trace must stay within 1 MiB cap (len={})",
+        trace.len()
+    );
+
+    let parsed = parse_jsonl_trace(trace.as_bytes()).expect("parse shrink trace");
+    // Must fail closed with Stage-7 ERR_LIMIT_TRIAL_WORK even under --allow-oom-refusal.
+    let out = replay_jsonl(
+        &parsed,
+        &ReplayOptions {
+            allow_oom_refusal: true,
+            ..ReplayOptions::default()
+        },
+    )
+    .expect("replay shrink trace");
+    assert_eq!(out.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out {
+        let err = t.error.as_ref().expect("expected trial-work limit error");
+        assert_eq!(err.code, ErrorCode::ErrLimitTrialWork);
+        assert!(err.line.is_some());
+        assert!(t.tenant_stats.trial_walked_tokens <= MAX_TRIAL_WALKED_TOKENS);
+        assert!(t.tenant_stats.trial_walked_tokens > MAX_TRIAL_WALKED_TOKENS - 1_024);
+    } else {
+        panic!("expected tenant replay outcome for shrink trace");
+    }
+}
+
+#[test]
+fn free_slot_toggle_preserves_small_classification_and_caps_one_mib_trace() {
+    fn build_toggle_trace(nx: usize, cycles: usize) -> String {
+        let capacity = 1_023 + nx + 1;
+        let mut lines = Vec::with_capacity(3 * nx + 2 * cycles + 16);
+        lines.push(format!(
+            "{{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":{capacity},\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}}"
+        ));
+        lines.push(
+            "{\"type\":\"tenant\",\"tenant_id\":\"h\",\"weight\":1,\"hard_quota_blocks\":1023,\"soft_quota_blocks\":0,\"base_priority\":7}"
+                .to_string(),
+        );
+        lines.push(
+            "{\"type\":\"tenant\",\"tenant_id\":\"c\",\"weight\":1,\"hard_quota_blocks\":1,\"soft_quota_blocks\":0,\"base_priority\":0}"
+                .to_string(),
+        );
+        for i in 0..nx {
+            lines.push(format!(
+                "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1024,\"soft_quota_blocks\":0,\"base_priority\":7}}"
+            ));
+        }
+        let zeros_1023 = vec!["0"; 1_023].join(",");
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"h\",\"seq_id\":\"h\",\"tokens\":[{zeros_1023}]}}"
+        ));
+        for i in 0..nx {
+            lines.push(format!(
+                "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"o\",\"tokens\":[{}]}}",
+                100_000 + i
+            ));
+        }
+        lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", nx + 1));
+        for i in 0..nx {
+            lines.push(format!(
+                "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_1023},1]}}"
+            ));
+        }
+        lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+
+        let mut remaining = cycles;
+        while remaining > 0 {
+            let batch = remaining.min(1_000);
+            for _ in 0..batch {
+                lines.push(
+                    "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"a\",\"tokens\":[5]}"
+                        .to_string(),
+                );
+                lines.push(
+                    "{\"type\":\"release\",\"tenant_id\":\"c\",\"seq_id\":\"a\"}".to_string(),
+                );
+            }
+            lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", 2 * batch));
+            remaining -= batch;
+        }
+        lines.join("\n") + "\n"
+    }
+
+    // 1. Small toggle (4 heads, 400 cycles): stays below MAX_TRIAL_WALKED_TOKENS and preserves
+    // exact alternating Quota / OOM classification (1,608 quota deferrals / 1,600 OOM deferrals).
+    let small_trace = build_toggle_trace(4, 400);
+    let parsed_small = parse_jsonl_trace(small_trace.as_bytes()).expect("parse small toggle");
+    let out_small =
+        replay_jsonl(&parsed_small, &ReplayOptions::default()).expect("replay small toggle");
+    assert_eq!(out_small.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out_small {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrQuotaExceeded);
+        assert_eq!(t.tenant_stats.quota_deferrals, 1_608);
+        assert_eq!(t.tenant_stats.oom_deferrals, 1_600);
+        assert!(t.tenant_stats.trial_walked_tokens < MAX_TRIAL_WALKED_TOKENS);
+        assert_eq!(t.stalled_queued, 4);
+    } else {
+        panic!("expected tenant replay outcome for small toggle");
+    }
+
+    // 2. Full <= 1 MiB toggle (234 heads, 3,284 cycles): fails closed cleanly under
+    // MAX_TRIAL_WALKED_TOKENS with Stage-7 ERR_LIMIT_TRIAL_WORK.
+    let full_trace = build_toggle_trace(234, 3_284);
+    assert!(
+        full_trace.len() <= 1_048_576,
+        "full toggle trace must stay within 1 MiB cap (len={})",
+        full_trace.len()
+    );
+    let parsed_full = parse_jsonl_trace(full_trace.as_bytes()).expect("parse full toggle");
+    let out_full =
+        replay_jsonl(&parsed_full, &ReplayOptions::default()).expect("replay full toggle");
+    assert_eq!(out_full.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out_full {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrLimitTrialWork);
+        assert!(t.tenant_stats.trial_walked_tokens <= MAX_TRIAL_WALKED_TOKENS);
+        assert!(t.tenant_stats.trial_walked_tokens > MAX_TRIAL_WALKED_TOKENS - 1_024);
+    } else {
+        panic!("expected tenant replay outcome for full toggle");
+    }
+}
+
+#[test]
+fn overlapping_churn_four_head_oom_storm_stays_bounded_under_trial_work_budget() {
+    // 4 OOM-blocked heads (needing 3 fresh blocks while 1-2 are free) under 8,181 overlapping
+    // ADMIT k(i+1) / RELEASE k(i) pairs (974,593 B): stays bounded under MAX_TRIAL_WALKED_TOKENS.
+    let nx: usize = 4;
+    let pairs: usize = 8_181;
+    let mut lines = Vec::with_capacity(16_384);
+    lines.push(
+        "{\"schema\":\"rkv-workload/v1\",\"type\":\"config\",\"mode\":\"tenant\",\"capacity\":1002,\"block_size\":1,\"aging_interval\":10000,\"max_starvation_ticks\":50000,\"drr_quantum_tokens\":1}"
+            .to_string(),
+    );
+    lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"h\",\"weight\":1,\"hard_quota_blocks\":999,\"soft_quota_blocks\":0,\"base_priority\":7}"
+            .to_string(),
+    );
+    lines.push(
+        "{\"type\":\"tenant\",\"tenant_id\":\"c\",\"weight\":1,\"hard_quota_blocks\":3,\"soft_quota_blocks\":0,\"base_priority\":0}"
+            .to_string(),
+    );
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"tenant\",\"tenant_id\":\"x{i}\",\"weight\":1,\"hard_quota_blocks\":1002,\"soft_quota_blocks\":0,\"base_priority\":7}}"
+        ));
+    }
+    let zeros_999 = vec!["0"; 999].join(",");
+    lines.push(format!(
+        "{{\"type\":\"admit\",\"tenant_id\":\"h\",\"seq_id\":\"h\",\"tokens\":[{zeros_999}]}}"
+    ));
+    lines.push(
+        "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k0\",\"tokens\":[7]}".to_string(),
+    );
+    lines.push(
+        "{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k1\",\"tokens\":[8]}".to_string(),
+    );
+    lines.push("{\"type\":\"tick\",\"count\":3}".to_string());
+    for i in 0..nx {
+        lines.push(format!(
+            "{{\"type\":\"admit\",\"tenant_id\":\"x{i}\",\"seq_id\":\"x\",\"tokens\":[{zeros_999},1,2,3]}}"
+        ));
+    }
+    lines.push("{\"type\":\"tick\",\"count\":1}".to_string());
+
+    let mut start = 1usize;
+    while start <= pairs {
+        let n = 2_000usize.min(pairs + 1 - start);
+        for i in start..start + n {
+            lines.push(format!(
+                "{{\"type\":\"admit\",\"tenant_id\":\"c\",\"seq_id\":\"k{}\",\"tokens\":[{}]}}",
+                i + 1,
+                1_000 + i
+            ));
+            lines.push(format!(
+                "{{\"type\":\"release\",\"tenant_id\":\"c\",\"seq_id\":\"k{i}\"}}"
+            ));
+        }
+        lines.push(format!("{{\"type\":\"tick\",\"count\":{}}}", 2 * n));
+        start += 2_000;
+    }
+
+    let trace = lines.join("\n") + "\n";
+    assert_eq!(trace.len(), 974_593);
+    assert!(trace.len() <= 1_048_576);
+
+    let parsed = parse_jsonl_trace(trace.as_bytes()).expect("parse 4-head OOM storm");
+    let out = replay_jsonl(&parsed, &ReplayOptions::default()).expect("replay 4-head OOM storm");
+    assert_eq!(out.exit_code(), 3);
+    if let radix_kv_scheduler::ReplayOutcome::Tenant(t) = out {
+        assert_eq!(t.error.as_ref().unwrap().code, ErrorCode::ErrOomAllPinned);
+        assert!(t.tenant_stats.trial_walked_tokens <= MAX_TRIAL_WALKED_TOKENS);
+        assert_eq!(t.stalled_queued, nx);
+    } else {
+        panic!("expected tenant replay outcome for 4-head OOM storm");
     }
 }
 

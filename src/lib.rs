@@ -57,7 +57,7 @@ pub use crate::tenant::{
     DrainStatus, FairShareConfig, ServedRequest, TenantConfig, TenantScheduler,
     TenantSchedulerStats, TenantUsage, TickOutcome, MAX_AGING_INTERVAL, MAX_DRR_QUANTUM_TOKENS,
     MAX_PRIORITY, MAX_QUEUED_REQUESTS, MAX_SIM_TICKS, MAX_STARVATION_TICKS, MAX_TENANTS,
-    MAX_TENANT_WEIGHT,
+    MAX_TENANT_WEIGHT, MAX_TRIAL_WALKED_TOKENS,
 };
 pub use crate::tiered::{
     ColdTierEviction, OffloadPolicy, TierInclusion, TierLatencyModel, TieredConfig, TieredKvCache,

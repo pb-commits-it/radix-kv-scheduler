@@ -9,9 +9,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{ErrorCode, InvariantError, SchedError};
-use crate::grammar::{is_valid_id, Command, MAX_TOKENS_PER_CMD};
-use crate::model::{BlockId, Policy, StepOutcome};
-use crate::scheduler::{InvariantWork, Scheduler};
+use crate::grammar::{is_valid_id, Command, MAX_TOKENS_PER_CMD, MAX_TOTAL_TOKENS};
+use crate::model::{BlockId, ChainHash, Policy, StepOutcome};
+use crate::scheduler::{InvariantWork, Scheduler, TrialIngestInfo};
 
 pub const MAX_TENANTS: usize = 256;
 pub const MAX_QUEUED_REQUESTS: usize = 4_096;
@@ -21,6 +21,9 @@ pub const MAX_AGING_INTERVAL: u64 = 10_000;
 pub const MAX_STARVATION_TICKS: u64 = 50_000;
 pub const MAX_DRR_QUANTUM_TOKENS: u64 = 65_536;
 pub const MAX_SIM_TICKS: u64 = 200_000;
+/// Deterministic per-replay Stage-7 ceiling on total tokens walked by tenant trial ingests
+/// (`16 * MAX_TOTAL_TOKENS = 16_777_216`).
+pub const MAX_TRIAL_WALKED_TOKENS: u64 = 16 * (MAX_TOTAL_TOKENS as u64);
 
 fn overflow_err(ctx: &str) -> SchedError {
     SchedError::new(
@@ -146,7 +149,7 @@ enum BlockedCache {
         tenant_version: u64,
         slots_needed_at_fail: u64,
         max_slots_needed: u64,
-        pin_dep: Option<(BlockId, u64)>,
+        pin_dep: Option<(BlockId, ChainHash)>,
     },
     Oom {
         tenant_version: u64,
@@ -154,6 +157,12 @@ enum BlockedCache {
         fail_total_unpins: u64,
         shortfall: u64,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TrialFailureMeta {
+    slots_or_shortfall: u64,
+    deepest_pinned: Option<(BlockId, ChainHash)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +266,7 @@ pub struct TenantSchedulerStats {
     pub reservation_deferrals: u64,
     pub max_wait_ticks: u64,
     pub trial_ingests: u64,
+    pub trial_walked_tokens: u64,
     pub memoized_skips: u64,
 }
 
@@ -607,7 +617,7 @@ impl TenantScheduler {
         cached_tv: u64,
         slots_needed_at_fail: u64,
         max_slots_needed: u64,
-        pin_dep: Option<(BlockId, u64)>,
+        pin_dep: Option<(BlockId, ChainHash)>,
     ) -> bool {
         if cached_tv != tenant_qver {
             return false;
@@ -617,7 +627,7 @@ impl TenantScheduler {
             return true;
         }
         avail >= slots_needed_at_fail
-            && pin_dep.is_none_or(|(b, s)| self.block_pin_seq.get(&b) == Some(&s))
+            && pin_dep.is_none_or(|(b, h)| self.scheduler.is_pinned_sealed_with_hash(b, h))
     }
 
     fn is_oom_cache_still_valid(
@@ -1287,34 +1297,20 @@ impl TenantScheduler {
                 let served = self.finalize_served(tid, 0, is_guarded, false, step)?;
                 Ok(Some(served))
             }
-            Err((err, slots_needed_at_fail)) if err.code == ErrorCode::ErrQuotaExceeded => {
+            Err((err, meta)) if err.code == ErrorCode::ErrQuotaExceeded => {
                 let max_slots_needed = self.max_slots_needed_for_command(tid, &cmd);
-                let pin_dep = {
-                    let ns_seq;
-                    let (append_seq, toks): (Option<&str>, &[u32]) = match &cmd {
-                        Command::Admit { tokens, .. } => (None, tokens.as_slice()),
-                        Command::Append { seq_id, tokens } => {
-                            ns_seq = namespaced_id(tid, seq_id);
-                            (Some(ns_seq.as_str()), tokens.as_slice())
-                        }
-                        _ => (None, &[]),
-                    };
-                    self.scheduler
-                        .deepest_pinned_chain_hit(append_seq, toks)
-                        .map(|b| (b, self.block_pin_seq.get(&b).copied().unwrap_or(u64::MAX)))
-                };
                 if let Some(head) = self.tenants.get_mut(tid).and_then(|t| t.queue.front_mut()) {
                     head.blocked = Some(BlockedCache::Quota {
                         tenant_version: tenant_qver,
-                        slots_needed_at_fail,
+                        slots_needed_at_fail: meta.slots_or_shortfall,
                         max_slots_needed,
-                        pin_dep,
+                        pin_dep: meta.deepest_pinned,
                     });
                 }
                 self.record_quota_deferral(tid, tick_quota_def)?;
                 self.try_dependency_safe_bypass(tid, is_guarded)
             }
-            Err((err, shortfall)) if err.code == ErrorCode::ErrOomAllPinned => {
+            Err((err, meta)) if err.code == ErrorCode::ErrOomAllPinned => {
                 let fail_seq = self.next_oom_event_seq()?;
                 if fail_seq > self.max_oom_fail_seq {
                     self.max_oom_fail_seq = fail_seq;
@@ -1325,7 +1321,7 @@ impl TenantScheduler {
                         tenant_version: tenant_qver,
                         fail_seq,
                         fail_total_unpins,
-                        shortfall: shortfall.max(1),
+                        shortfall: meta.slots_or_shortfall.max(1),
                     });
                 }
                 self.record_oom_deferral(tid, tick_oom_def)?;
@@ -1440,12 +1436,13 @@ impl TenantScheduler {
     }
 
     /// Executes `cmd` for `tid` against the underlying [`Scheduler`] using `apply_checked`
-    /// (zero duplicated ingest logic; full transactional rollback on quota failure or OOM).
+    /// (zero duplicated ingest logic; full transactional rollback on quota failure, OOM, or
+    /// trial-work budget exhaustion).
     fn try_execute_command(
         &mut self,
         tid: &str,
         cmd: &Command,
-    ) -> Result<StepOutcome, (SchedError, u64)> {
+    ) -> Result<StepOutcome, (SchedError, TrialFailureMeta)> {
         // Enforce explicit lease ownership on UNPIN prior to invoking Scheduler.
         if let Command::Unpin { lease_id } = cmd {
             if !self.tenants[tid].active_leases.contains_key(lease_id) {
@@ -1454,7 +1451,7 @@ impl TenantScheduler {
                         ErrorCode::ErrUnknownLease,
                         format!("tenant {tid} does not own active lease {lease_id}"),
                     ),
-                    1,
+                    TrialFailureMeta::default(),
                 ));
             }
         }
@@ -1467,17 +1464,16 @@ impl TenantScheduler {
         let step = match cmd {
             Command::Admit { seq_id, .. } => {
                 let ns_seq = namespaced_id(tid, seq_id);
+                let mut trial_info =
+                    TrialIngestInfo::new(self.stats.trial_walked_tokens, MAX_TRIAL_WALKED_TOKENS);
                 let existing_pinned = &self.tenants[tid].pinned_blocks;
-                self.scheduler
-                    .apply_checked_with_oom_shortfall(&ns_cmd, false, |sched| {
-                        let mut added = BTreeSet::new();
-                        sched.collect_seq_pinned_into(&ns_seq, &mut added);
-                        let mut extra = 0usize;
-                        for bid in &added {
-                            if !existing_pinned.contains(bid) {
-                                extra += 1;
-                            }
-                        }
+                let res = self.scheduler.apply_checked_with_trial_info(
+                    &ns_cmd,
+                    false,
+                    &mut trial_info,
+                    |sched| {
+                        let extra =
+                            sched.count_seq_newly_pinned(&ns_seq, existing_pinned, None, None);
                         let total = existing_pinned.len() + extra;
                         if total > hard_quota {
                             let unpinned_after = u64::from(sched.unpinned_slot_count());
@@ -1490,50 +1486,92 @@ impl TenantScheduler {
                             ));
                         }
                         Ok(())
-                    })
-                    .map_err(|(e, sf)| {
-                        let metric = if e.code == ErrorCode::ErrQuotaExceeded {
-                            quota_slots_consumed
-                        } else {
-                            sf
-                        };
-                        (sanitize_tenant_error(tid, e), metric)
-                    })?
+                    },
+                );
+                self.stats.trial_walked_tokens = self
+                    .stats
+                    .trial_walked_tokens
+                    .checked_add(trial_info.walked_tokens)
+                    .ok_or_else(|| {
+                        (
+                            overflow_err("trial_walked_tokens"),
+                            TrialFailureMeta::default(),
+                        )
+                    })?;
+                res.map_err(|e| {
+                    let slots_or_shortfall = if e.code == ErrorCode::ErrQuotaExceeded {
+                        quota_slots_consumed
+                    } else {
+                        trial_info.oom_shortfall
+                    };
+                    (
+                        sanitize_tenant_error(tid, e),
+                        TrialFailureMeta {
+                            slots_or_shortfall,
+                            deepest_pinned: trial_info.deepest_pinned,
+                        },
+                    )
+                })?
             }
-            Command::Append { .. } => {
-                let active_seqs = &self.tenants[tid].active_seqs;
-                let active_leases = &self.tenants[tid].active_leases;
-                self.scheduler
-                    .apply_checked_with_oom_shortfall(&ns_cmd, false, |sched| {
-                        let mut candidate = BTreeSet::new();
-                        for local_s in active_seqs {
-                            let ns_s = namespaced_id(tid, local_s);
-                            sched.collect_seq_pinned_into(&ns_s, &mut candidate);
-                        }
-                        for &tip in active_leases.values() {
-                            sched.collect_ancestor_chain_into(tip, &mut candidate);
-                        }
-                        if candidate.len() > hard_quota {
+            Command::Append { seq_id, .. } => {
+                let ns_seq = namespaced_id(tid, seq_id);
+                let (old_tip, excluded_old_tail) =
+                    self.scheduler.seq_tip_and_exclusive_tail(&ns_seq);
+                let mut trial_info =
+                    TrialIngestInfo::new(self.stats.trial_walked_tokens, MAX_TRIAL_WALKED_TOKENS);
+                let existing_pinned = &self.tenants[tid].pinned_blocks;
+                let base_len = existing_pinned
+                    .len()
+                    .saturating_sub(usize::from(excluded_old_tail.is_some()));
+                let res = self.scheduler.apply_checked_with_trial_info(
+                    &ns_cmd,
+                    false,
+                    &mut trial_info,
+                    |sched| {
+                        let extra = sched.count_seq_newly_pinned(
+                            &ns_seq,
+                            existing_pinned,
+                            old_tip,
+                            excluded_old_tail,
+                        );
+                        let total = base_len + extra;
+                        if total > hard_quota {
                             let unpinned_after = u64::from(sched.unpinned_slot_count());
                             quota_slots_consumed = unpinned_before.saturating_sub(unpinned_after);
                             return Err(SchedError::new(
                                 ErrorCode::ErrQuotaExceeded,
                                 format!(
-                                    "tenant {tid} hard quota exceeded ({} > {hard_quota} blocks)",
-                                    candidate.len()
+                                    "tenant {tid} hard quota exceeded ({total} > {hard_quota} blocks)"
                                 ),
                             ));
                         }
                         Ok(())
-                    })
-                    .map_err(|(e, sf)| {
-                        let metric = if e.code == ErrorCode::ErrQuotaExceeded {
-                            quota_slots_consumed
-                        } else {
-                            sf
-                        };
-                        (sanitize_tenant_error(tid, e), metric)
-                    })?
+                    },
+                );
+                self.stats.trial_walked_tokens = self
+                    .stats
+                    .trial_walked_tokens
+                    .checked_add(trial_info.walked_tokens)
+                    .ok_or_else(|| {
+                        (
+                            overflow_err("trial_walked_tokens"),
+                            TrialFailureMeta::default(),
+                        )
+                    })?;
+                res.map_err(|e| {
+                    let slots_or_shortfall = if e.code == ErrorCode::ErrQuotaExceeded {
+                        quota_slots_consumed
+                    } else {
+                        trial_info.oom_shortfall
+                    };
+                    (
+                        sanitize_tenant_error(tid, e),
+                        TrialFailureMeta {
+                            slots_or_shortfall,
+                            deepest_pinned: trial_info.deepest_pinned,
+                        },
+                    )
+                })?
             }
             Command::Fork { .. }
             | Command::Pin { .. }
@@ -1541,7 +1579,7 @@ impl TenantScheduler {
             | Command::Release { .. } => self
                 .scheduler
                 .apply(&ns_cmd, false)
-                .map_err(|e| (sanitize_tenant_error(tid, e), 1))?,
+                .map_err(|e| (sanitize_tenant_error(tid, e), TrialFailureMeta::default()))?,
         };
 
         // Update tenant active handles and incremental block attribution after commit.
@@ -1568,13 +1606,16 @@ impl TenantScheduler {
                     t.active_seqs.remove(seq_id);
                 }
             }
-            t.quota_version = t
-                .quota_version
-                .checked_add(1)
-                .ok_or_else(|| (overflow_err("tenant.quota_version"), 1))?;
+            t.quota_version = t.quota_version.checked_add(1).ok_or_else(|| {
+                (
+                    overflow_err("tenant.quota_version"),
+                    TrialFailureMeta::default(),
+                )
+            })?;
         }
 
-        self.refresh_tenant_attribution(tid).map_err(|e| (e, 1))?;
+        self.refresh_tenant_attribution(tid)
+            .map_err(|e| (e, TrialFailureMeta::default()))?;
 
         Ok(step)
     }
@@ -2540,6 +2581,13 @@ mod tests {
             }
 
             assert_non_memo_stats_eq(memo.stats(), unmemo.stats());
+            assert!(
+                memo.stats().trial_walked_tokens <= unmemo.stats().trial_walked_tokens,
+                "seed={seed} memoized walked tokens {} exceeded unmemoized {}",
+                memo.stats().trial_walked_tokens,
+                unmemo.stats().trial_walked_tokens
+            );
+            assert!(memo.stats().trial_walked_tokens <= MAX_TRIAL_WALKED_TOKENS);
             assert_eq!(
                 memo.all_tenant_usages(),
                 unmemo.all_tenant_usages(),
@@ -2580,5 +2628,297 @@ mod tests {
             total_quota_to_oom_same_head > 0,
             "differential suite must exercise same-head quota-to-OOM transitions"
         );
+    }
+
+    #[test]
+    fn quota_memo_reuses_repinned_prefix_block_with_same_chain_hash() {
+        let cfg = FairShareConfig {
+            aging_interval: 10_000,
+            max_starvation_ticks: 50_000,
+            drr_quantum_tokens: 1,
+        };
+        let mut memo = TenantScheduler::new(1_010, 1, Policy::PrefixLru, cfg.clone()).unwrap();
+        let mut unmemo = TenantScheduler::new(1_010, 1, Policy::PrefixLru, cfg).unwrap();
+        unmemo.set_memoization_enabled(false);
+
+        for ts in [&mut memo, &mut unmemo] {
+            ts.register_tenant(TenantConfig {
+                tenant_id: "c".to_string(),
+                weight: 1,
+                hard_quota_blocks: 1_000,
+                soft_quota_blocks: 0,
+                base_priority: 7,
+            })
+            .unwrap();
+            for i in 0..4u32 {
+                ts.register_tenant(TenantConfig {
+                    tenant_id: format!("x{i}"),
+                    weight: 1,
+                    hard_quota_blocks: 1_000,
+                    soft_quota_blocks: 0,
+                    base_priority: 0,
+                })
+                .unwrap();
+            }
+            ts.enqueue(
+                "c",
+                Command::Admit {
+                    seq_id: "base".to_string(),
+                    tokens: vec![0; 998],
+                },
+                None,
+            )
+            .unwrap();
+            ts.enqueue(
+                "c",
+                Command::Fork {
+                    src_seq_id: "base".to_string(),
+                    dst_seq_id: "s".to_string(),
+                },
+                None,
+            )
+            .unwrap();
+            ts.enqueue(
+                "c",
+                Command::Append {
+                    seq_id: "s".to_string(),
+                    tokens: vec![1],
+                },
+                None,
+            )
+            .unwrap();
+            for i in 0..4u32 {
+                ts.enqueue(
+                    &format!("x{i}"),
+                    Command::Admit {
+                        seq_id: "o".to_string(),
+                        tokens: vec![100_000 + i],
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+        }
+        for _ in 0..7 {
+            assert_eq!(
+                memo.schedule_tick().unwrap(),
+                unmemo.schedule_tick().unwrap()
+            );
+        }
+
+        let mut shared = vec![0u32; 998];
+        shared.push(1);
+        shared.push(2);
+        for ts in [&mut memo, &mut unmemo] {
+            for i in 0..4u32 {
+                ts.enqueue(
+                    &format!("x{i}"),
+                    Command::Admit {
+                        seq_id: "x".to_string(),
+                        tokens: shared.clone(),
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            memo.schedule_tick().unwrap(),
+            unmemo.schedule_tick().unwrap()
+        );
+
+        // Flap the deepest shared prefix block [0..0, 1] between evaluations: `c` releases and
+        // re-pins the exact same block (new pin episode, same chain hash) before `x0..x3` run.
+        for _ in 0..30 {
+            for ts in [&mut memo, &mut unmemo] {
+                ts.enqueue(
+                    "c",
+                    Command::Release {
+                        seq_id: "s".to_string(),
+                    },
+                    None,
+                )
+                .unwrap();
+                ts.enqueue(
+                    "c",
+                    Command::Fork {
+                        src_seq_id: "base".to_string(),
+                        dst_seq_id: "s".to_string(),
+                    },
+                    None,
+                )
+                .unwrap();
+                ts.enqueue(
+                    "c",
+                    Command::Append {
+                        seq_id: "s".to_string(),
+                        tokens: vec![1],
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            for _ in 0..4 {
+                assert_eq!(
+                    memo.schedule_tick().unwrap(),
+                    unmemo.schedule_tick().unwrap()
+                );
+            }
+        }
+
+        assert_non_memo_stats_eq(memo.stats(), unmemo.stats());
+        assert_eq!(memo.all_tenant_usages(), unmemo.all_tenant_usages());
+        assert_eq!(memo.scheduler().snapshot(), unmemo.scheduler().snapshot());
+        // 1 (base) + 1 (initial append) + 4 (x holds) + 4 (blocked heads once) + 30 (1-tok appends).
+        assert_eq!(memo.stats().trial_ingests, 2 + 2 * 4 + 30);
+        assert!(memo.stats().memoized_skips >= 4 * 30);
+        assert!(memo.stats().trial_walked_tokens < 10_000);
+        memo.check_invariants().unwrap();
+        unmemo.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn trial_walked_tokens_budget_fails_closed_mid_ingest_preserving_invariants() {
+        assert_eq!(MAX_TRIAL_WALKED_TOKENS, 16 * (MAX_TOTAL_TOKENS as u64));
+        assert_eq!(MAX_TRIAL_WALKED_TOKENS, 16_777_216);
+
+        let mut ts =
+            TenantScheduler::new(16, 2, Policy::PrefixLru, FairShareConfig::default()).unwrap();
+        ts.register_tenant(TenantConfig {
+            tenant_id: "a".to_string(),
+            weight: 1,
+            hard_quota_blocks: 8,
+            soft_quota_blocks: 0,
+            base_priority: 1,
+        })
+        .unwrap();
+
+        // Prime near the ceiling: 5 tokens remaining, so a 10-token ADMIT (bs=2) can walk at
+        // most 2 chunks (4 tokens) and must fail closed on chunk 3 before walking token 6.
+        ts.stats.trial_walked_tokens = MAX_TRIAL_WALKED_TOKENS - 5;
+        ts.enqueue_with_source(
+            "a",
+            Command::Admit {
+                seq_id: "s1".to_string(),
+                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            },
+            None,
+            Some(99),
+            Some(12),
+        )
+        .unwrap();
+
+        let err = ts.schedule_tick().unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrLimitTrialWork);
+        assert_eq!(err.code.stage(), 7);
+        assert_eq!(err.code.exit_code(), 3);
+        assert_eq!(ts.last_error_source(), (Some(99), Some(12)));
+        assert_eq!(ts.stats().trial_walked_tokens, MAX_TRIAL_WALKED_TOKENS - 1);
+        assert_eq!(ts.total_queued(), 1);
+        assert_eq!(ts.scheduler().active_seq_count(), 0);
+        ts.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn append_quota_post_check_handles_freed_and_recycled_exclusive_partial_tail() {
+        let cfg = FairShareConfig::default();
+        let mut memo = TenantScheduler::new(4, 2, Policy::PrefixLru, cfg.clone()).unwrap();
+        let mut unmemo = TenantScheduler::new(4, 2, Policy::PrefixLru, cfg).unwrap();
+        unmemo.set_memoization_enabled(false);
+
+        for ts in [&mut memo, &mut unmemo] {
+            ts.register_tenant(TenantConfig {
+                tenant_id: "a".to_string(),
+                weight: 1,
+                hard_quota_blocks: 3,
+                soft_quota_blocks: 0,
+                base_priority: 5,
+            })
+            .unwrap();
+            ts.register_tenant(TenantConfig {
+                tenant_id: "b".to_string(),
+                weight: 1,
+                hard_quota_blocks: 4,
+                soft_quota_blocks: 0,
+                base_priority: 7,
+            })
+            .unwrap();
+
+            // `b` pins sealed block [1, 2] at slot 0.
+            ts.enqueue(
+                "b",
+                Command::Admit {
+                    seq_id: "b1".to_string(),
+                    tokens: vec![1, 2],
+                },
+                None,
+            )
+            .unwrap();
+            // `a` pins exclusive partial tail [1] at slot 1 and sealed [9, 9] at slot 2.
+            ts.enqueue(
+                "a",
+                Command::Admit {
+                    seq_id: "a1".to_string(),
+                    tokens: vec![1],
+                },
+                None,
+            )
+            .unwrap();
+            ts.enqueue(
+                "a",
+                Command::Admit {
+                    seq_id: "a2".to_string(),
+                    tokens: vec![9, 9],
+                },
+                None,
+            )
+            .unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                memo.schedule_tick().unwrap(),
+                unmemo.schedule_tick().unwrap()
+            );
+        }
+
+        // Appending [2, 3, 4, 5, 6] to a1 merges [1, 2] into slot 0, frees exclusive tail slot 1,
+        // and immediately recycles slot 1 for [3, 4] plus slot 3 for [5, 6] -> 4 blocks > quota 3.
+        for ts in [&mut memo, &mut unmemo] {
+            ts.enqueue(
+                "a",
+                Command::Append {
+                    seq_id: "a1".to_string(),
+                    tokens: vec![2, 3, 4, 5, 6],
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let tm = memo.schedule_tick().unwrap();
+        let tu = unmemo.schedule_tick().unwrap();
+        assert_eq!(tm, tu);
+        assert!(tm.served.is_none());
+        assert_eq!(tm.quota_deferrals, 1);
+
+        // Releasing a2 drops `a`'s pinned count to 1, allowing the recycled-tail append (3 blocks <= 3).
+        for ts in [&mut memo, &mut unmemo] {
+            ts.enqueue(
+                "a",
+                Command::Release {
+                    seq_id: "a2".to_string(),
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let dm = memo.drain(8).unwrap();
+        let du = unmemo.drain(8).unwrap();
+        assert_eq!(dm, du);
+        assert!(matches!(dm, DrainStatus::Completed { .. }));
+        assert_eq!(memo.tenant_usage("a").unwrap().attributed_blocks, 3);
+        assert_eq!(memo.all_tenant_usages(), unmemo.all_tenant_usages());
+        assert_eq!(memo.scheduler().snapshot(), unmemo.scheduler().snapshot());
+        memo.check_invariants().unwrap();
+        unmemo.check_invariants().unwrap();
     }
 }

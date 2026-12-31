@@ -94,6 +94,51 @@ pub struct InvariantWork {
     pub chain_hashes_verified: u64,
 }
 
+/// Deterministic per-trial ingest telemetry and walked-token budget tracker used by
+/// [`crate::tenant::TenantScheduler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrialIngestInfo {
+    pub oom_shortfall: u64,
+    pub walked_tokens: u64,
+    pub deepest_pinned: Option<(BlockId, ChainHash)>,
+    prior_walked_tokens: u64,
+    max_walked_tokens: u64,
+}
+
+impl TrialIngestInfo {
+    pub(crate) fn new(prior_walked_tokens: u64, max_walked_tokens: u64) -> Self {
+        Self {
+            oom_shortfall: 1,
+            walked_tokens: 0,
+            deepest_pinned: None,
+            prior_walked_tokens,
+            max_walked_tokens,
+        }
+    }
+
+    fn charge_walked(&mut self, tokens: u64) -> Result<(), SchedError> {
+        let next_local = self
+            .walked_tokens
+            .checked_add(tokens)
+            .ok_or_else(|| overflow_err("trial_walked_tokens"))?;
+        let next_total = self
+            .prior_walked_tokens
+            .checked_add(next_local)
+            .ok_or_else(|| overflow_err("trial_walked_tokens"))?;
+        if next_total > self.max_walked_tokens {
+            return Err(SchedError::new(
+                ErrorCode::ErrLimitTrialWork,
+                format!(
+                    "trial ingest walked tokens {next_total} exceeds MAX_TRIAL_WALKED_TOKENS ({})",
+                    self.max_walked_tokens
+                ),
+            ));
+        }
+        self.walked_tokens = next_local;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct CommitTrace {
     sealed_events: Vec<SealedEvent>,
@@ -444,63 +489,67 @@ impl Scheduler {
         }
     }
 
-    /// Deepest chain block that ingesting `tokens` (into `append_seq`, or a fresh sequence) would
-    /// hit while it is already pinned; pinned hits always form a prefix of the walked chain.
-    pub(crate) fn deepest_pinned_chain_hit(
+    /// Returns true if `bid` currently holds a reachable (non-orphaned), pinned sealed block
+    /// carrying `expected_hash`.
+    pub(crate) fn is_pinned_sealed_with_hash(
         &self,
-        append_seq: Option<&str>,
-        tokens: &[TokenId],
-    ) -> Option<BlockId> {
-        let bs = self.block_size as usize;
-        let is_pinned_sealed =
-            |c: BlockId| matches!(&self.slots[c as usize], Slot::Sealed(b) if b.is_pinned());
-        let mut offset = 0usize;
-        let mut cur_tip: Option<BlockId> = None;
-        let mut deepest = None;
+        bid: BlockId,
+        expected_hash: ChainHash,
+    ) -> bool {
+        matches!(
+            self.slots.get(bid as usize),
+            Some(Slot::Sealed(b)) if !b.orphaned && b.is_pinned() && b.chain_hash == expected_hash
+        )
+    }
 
-        if let Some(sid) = append_seq {
-            let h = self.seqs.get(sid)?;
-            cur_tip = h.tip;
-            if let Some(tid) = h.tail {
-                let Slot::Partial(p) = &self.slots[tid as usize] else {
-                    return None;
-                };
-                if p.tokens.len() + tokens.len() < bs {
-                    return None;
-                }
-                let need = bs - p.tokens.len();
-                let mut full = Vec::with_capacity(bs);
-                full.extend_from_slice(&p.tokens);
-                full.extend_from_slice(&tokens[..need]);
-                let (ph, _) = self.parent_hash_and_depth(cur_tip).ok()?;
-                let th = chain_hash(&ph, self.block_size, &full);
-                match self.find_reachable_child(cur_tip, th, &full) {
-                    Some(c) if is_pinned_sealed(c) => {
-                        deepest = Some(c);
-                        cur_tip = Some(c);
-                    }
-                    _ => return None,
-                }
-                offset = need;
-            }
-        }
+    /// Returns `(tip, exclusive_tail_block_id)` for `seq_id`, where `exclusive_tail_block_id` is
+    /// `Some(tid)` iff `seq_id` currently owns a partial tail with `cow_refs == 1`.
+    pub(crate) fn seq_tip_and_exclusive_tail(
+        &self,
+        seq_id: &str,
+    ) -> (Option<BlockId>, Option<BlockId>) {
+        let Some(h) = self.seqs.get(seq_id) else {
+            return (None, None);
+        };
+        let exclusive_tail = h.tail.filter(|&tid| {
+            matches!(self.slots.get(tid as usize), Some(Slot::Partial(p)) if p.cow_refs == 1)
+        });
+        (h.tip, exclusive_tail)
+    }
 
-        while tokens.len() - offset >= bs {
-            let chunk = &tokens[offset..offset + bs];
-            let Ok((ph, _)) = self.parent_hash_and_depth(cur_tip) else {
+    /// Counts distinct blocks newly pinned by `seq_id` outside `existing_pinned` (treating
+    /// `excluded_old_tail` as absent from `existing_pinned` when an exclusive partial tail may
+    /// have been promoted, freed, or recycled during `Append`), in `O(newly_added_blocks)` time.
+    pub(crate) fn count_seq_newly_pinned(
+        &self,
+        seq_id: &str,
+        existing_pinned: &BTreeSet<BlockId>,
+        stop_tip: Option<BlockId>,
+        excluded_old_tail: Option<BlockId>,
+    ) -> usize {
+        let Some(handle) = self.seqs.get(seq_id) else {
+            return 0;
+        };
+        let in_base =
+            |bid: BlockId| excluded_old_tail != Some(bid) && existing_pinned.contains(&bid);
+        let mut added = 0usize;
+        let mut cur = handle.tip;
+        while let Some(bid) = cur {
+            if Some(bid) == stop_tip || in_base(bid) {
                 break;
-            };
-            let th = chain_hash(&ph, self.block_size, chunk);
-            match self.find_reachable_child(cur_tip, th, chunk) {
-                Some(c) if is_pinned_sealed(c) => {
-                    deepest = Some(c);
-                    cur_tip = Some(c);
-                }
-                _ => break,
             }
-            offset += bs;
+            added += 1;
+            cur = match self.slots.get(bid as usize) {
+                Some(Slot::Sealed(b)) => b.parent_id,
+                _ => None,
+            };
         }
-        deepest
+        if let Some(tid) = handle.tail {
+            if !in_base(tid) {
+                added += 1;
+            }
+        }
+        added
     }
 
     fn inc_reachable_hash(&mut self, hash: ChainHash) {
@@ -558,24 +607,17 @@ impl Scheduler {
         self.apply_internal(cmd, allow_oom_refusal, post_check, None, None)
     }
 
-    pub(crate) fn apply_checked_with_oom_shortfall<F>(
+    pub(crate) fn apply_checked_with_trial_info<F>(
         &mut self,
         cmd: &Command,
         allow_oom_refusal: bool,
+        trial_info: &mut TrialIngestInfo,
         post_check: F,
-    ) -> Result<StepOutcome, (SchedError, u64)>
+    ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
     {
-        let mut shortfall: u64 = 1;
-        self.apply_internal(
-            cmd,
-            allow_oom_refusal,
-            post_check,
-            None,
-            Some(&mut shortfall),
-        )
-        .map_err(|err| (err, shortfall))
+        self.apply_internal(cmd, allow_oom_refusal, post_check, None, Some(trial_info))
     }
 
     fn apply_internal<F>(
@@ -584,7 +626,7 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
-        oom_shortfall: Option<&mut u64>,
+        trial_info: Option<&mut TrialIngestInfo>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -596,7 +638,7 @@ impl Scheduler {
                 allow_oom_refusal,
                 post_check,
                 trace,
-                oom_shortfall,
+                trial_info,
             ),
             Command::Append { seq_id, tokens } => self.apply_append(
                 seq_id,
@@ -604,7 +646,7 @@ impl Scheduler {
                 allow_oom_refusal,
                 post_check,
                 trace,
-                oom_shortfall,
+                trial_info,
             ),
             Command::Fork {
                 src_seq_id,
@@ -629,7 +671,7 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
-        oom_shortfall: Option<&mut u64>,
+        trial_info: Option<&mut TrialIngestInfo>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -683,7 +725,7 @@ impl Scheduler {
             },
         );
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, oom_shortfall) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, trial_info) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -736,7 +778,7 @@ impl Scheduler {
         allow_oom_refusal: bool,
         post_check: F,
         trace: Option<&mut CommitTrace>,
-        oom_shortfall: Option<&mut u64>,
+        trial_info: Option<&mut TrialIngestInfo>,
     ) -> Result<StepOutcome, SchedError>
     where
         F: FnOnce(&Scheduler) -> Result<(), SchedError>,
@@ -783,7 +825,7 @@ impl Scheduler {
             prev: Some(prev_handle),
         });
 
-        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, oom_shortfall) {
+        match self.ingest_tokens(seq_id, tokens, next_tick, &mut undo, trace, trial_info) {
             Ok(()) => {
                 if let Err(err) = post_check(self) {
                     self.rollback_transaction(
@@ -1202,10 +1244,11 @@ impl Scheduler {
         tick: u64,
         undo: &mut Vec<UndoAction>,
         mut trace: Option<&mut CommitTrace>,
-        mut oom_shortfall: Option<&mut u64>,
+        mut trial_info: Option<&mut TrialIngestInfo>,
     ) -> Result<(), SchedError> {
         let bs = self.block_size as usize;
         let mut cursor: usize = 0;
+        let mut hit_pinned_prefix = true;
 
         // Step A: existing unsealed partial tail block.
         let initial_tail = self.seqs.get(seq_id).and_then(|s| s.tail);
@@ -1244,6 +1287,15 @@ impl Scheduler {
                 )))]
                 let skip_cow_split = false;
 
+                if let Some(ti) = trial_info.as_deref_mut() {
+                    let walked = if cow_refs == 1 || skip_cow_split {
+                        tokens.len() as u64
+                    } else {
+                        (existing + tokens.len()) as u64
+                    };
+                    ti.charge_walked(walked)?;
+                }
+
                 if cow_refs == 1 || skip_cow_split {
                     undo.push(UndoAction::RestorePartialTokens {
                         block_id: tid,
@@ -1263,8 +1315,8 @@ impl Scheduler {
                         Ok(id) => id,
                         Err(err) => {
                             if err.code == ErrorCode::ErrOomAllPinned {
-                                if let Some(sf) = oom_shortfall.as_deref_mut() {
-                                    *sf = 1;
+                                if let Some(ti) = trial_info.as_deref_mut() {
+                                    ti.oom_shortfall = 1;
                                 }
                             }
                             return Err(err);
@@ -1357,6 +1409,10 @@ impl Scheduler {
                     ));
                 }
 
+                if let Some(ti) = trial_info.as_deref_mut() {
+                    ti.charge_walked(bs as u64)?;
+                }
+
                 let need = bs - existing;
                 let mut full_toks = Vec::with_capacity(bs);
                 if let Slot::Partial(p) = &self.slots[tid as usize] {
@@ -1374,6 +1430,17 @@ impl Scheduler {
                 let (parent_hash, depth) = self.parent_hash_and_depth(cur_tip)?;
                 let target_hash = chain_hash(&parent_hash, self.block_size, &full_toks);
                 let found = self.find_reachable_child(cur_tip, target_hash, &full_toks);
+                if let Some(ti) = trial_info.as_deref_mut() {
+                    if let Some(c) = found {
+                        if matches!(&self.slots[c as usize], Slot::Sealed(b) if b.is_pinned()) {
+                            ti.deepest_pinned = Some((c, target_hash));
+                        } else {
+                            hit_pinned_prefix = false;
+                        }
+                    } else {
+                        hit_pinned_prefix = false;
+                    }
+                }
 
                 if let Some(c) = found {
                     // Seal-dedup merge into existing trie block `c`.
@@ -1478,9 +1545,9 @@ impl Scheduler {
                         Ok(id) => id,
                         Err(err) => {
                             if err.code == ErrorCode::ErrOomAllPinned {
-                                if let Some(sf) = oom_shortfall.as_deref_mut() {
+                                if let Some(ti) = trial_info.as_deref_mut() {
                                     let rem_blocks = (tokens.len() - need).div_ceil(bs) as u64;
-                                    *sf = 1u64.saturating_add(rem_blocks);
+                                    ti.oom_shortfall = 1u64.saturating_add(rem_blocks);
                                 }
                             }
                             return Err(err);
@@ -1567,11 +1634,27 @@ impl Scheduler {
 
         // Step B: aligned full B-token chunks while remaining >= B.
         while tokens.len() - cursor >= bs {
+            if let Some(ti) = trial_info.as_deref_mut() {
+                ti.charge_walked(bs as u64)?;
+            }
             let chunk = &tokens[cursor..cursor + bs];
             let cur_tip = self.seqs.get(seq_id).and_then(|s| s.tip);
             let (parent_hash, depth) = self.parent_hash_and_depth(cur_tip)?;
             let target_hash = chain_hash(&parent_hash, self.block_size, chunk);
             let found = self.find_reachable_child(cur_tip, target_hash, chunk);
+            if hit_pinned_prefix {
+                if let Some(ti) = trial_info.as_deref_mut() {
+                    if let Some(c) = found {
+                        if matches!(&self.slots[c as usize], Slot::Sealed(b) if b.is_pinned()) {
+                            ti.deepest_pinned = Some((c, target_hash));
+                        } else {
+                            hit_pinned_prefix = false;
+                        }
+                    } else {
+                        hit_pinned_prefix = false;
+                    }
+                }
+            }
 
             if let Some(c) = found {
                 // Prefix hit.
@@ -1608,8 +1691,9 @@ impl Scheduler {
                     Ok(id) => id,
                     Err(err) => {
                         if err.code == ErrorCode::ErrOomAllPinned {
-                            if let Some(sf) = oom_shortfall.as_deref_mut() {
-                                *sf = ((tokens.len() - cursor).div_ceil(bs) as u64).max(1);
+                            if let Some(ti) = trial_info.as_deref_mut() {
+                                ti.oom_shortfall =
+                                    ((tokens.len() - cursor).div_ceil(bs) as u64).max(1);
                             }
                         }
                         return Err(err);
@@ -1681,13 +1765,16 @@ impl Scheduler {
         // Step C: trailing 1..B tokens into a fresh PartialTailBlock.
         if cursor < tokens.len() {
             let rem = &tokens[cursor..];
+            if let Some(ti) = trial_info.as_deref_mut() {
+                ti.charge_walked(rem.len() as u64)?;
+            }
             let cur_tip = self.seqs.get(seq_id).and_then(|s| s.tip);
             let new_tid = match self.alloc_physical_block(undo, trace) {
                 Ok(id) => id,
                 Err(err) => {
                     if err.code == ErrorCode::ErrOomAllPinned {
-                        if let Some(sf) = oom_shortfall {
-                            *sf = 1;
+                        if let Some(ti) = trial_info {
+                            ti.oom_shortfall = 1;
                         }
                     }
                     return Err(err);

@@ -47,6 +47,7 @@ pub enum ErrorCode {
     ErrLimitQueueFull,
     ErrQuotaExceeded,
     ErrLimitSimTicks,
+    ErrLimitTrialWork,
     ErrInvalidTierConfig,
     ErrInvalidDisaggConfig,
     ErrJsonlSyntax,
@@ -110,6 +111,7 @@ impl ErrorCode {
             Self::ErrLimitQueueFull => "ERR_LIMIT_QUEUE_FULL",
             Self::ErrQuotaExceeded => "ERR_QUOTA_EXCEEDED",
             Self::ErrLimitSimTicks => "ERR_LIMIT_SIM_TICKS",
+            Self::ErrLimitTrialWork => "ERR_LIMIT_TRIAL_WORK",
             Self::ErrInvalidTierConfig => "ERR_INVALID_TIER_CONFIG",
             Self::ErrInvalidDisaggConfig => "ERR_INVALID_DISAGG_CONFIG",
             Self::ErrJsonlSyntax => "ERR_JSONL_SYNTAX",
@@ -178,6 +180,7 @@ impl ErrorCode {
             | Self::ErrLimitQueueFull
             | Self::ErrQuotaExceeded
             | Self::ErrLimitSimTicks
+            | Self::ErrLimitTrialWork
             | Self::ErrDuplicateRequest
             | Self::ErrLimitRequests
             | Self::ErrRequestExceedsCapacity => 7,

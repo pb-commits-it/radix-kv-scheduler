@@ -23,7 +23,7 @@ All plotted numbers below are exact integer semantic outputs from `rkv-sim bench
 1. **Multi-Tenant Fair-Share KV Quota & Starvation-Free Scheduler (`src/tenant.rs`)**:
    - Bijective per-tenant local ID namespace (`"{tenant_id}/{local_id}"`) preventing cross-tenant handle collisions or unauthorized `UNPIN`/`RELEASE`.
    - Full lease and sequence pin attribution with dual charging: full-charge hard quotas enforced atomically via `Scheduler::apply_checked` (reusing `UndoLog` rollback) plus exact integer proportional `fair_share_milli` (`sum_T fair_share_milli(T) == 1_000 * unique_pinned_blocks`) for soft quotas and tie-breaks.
-   - Two-band priority aging with least-recently-served guarded ordering (bounding head wait to `max_starvation_ticks + (tenant_count - 1)` when all queued heads are feasible without contention, plus freeing/bypass ticks under capacity contention), weighted Deficit Round Robin (DRR) within the same effective-priority band (priority strictly dominates DRR), Jain's fairness index over all demanding tenants (returning `10_000` when all demanding tenants have zero served tokens), OOM capacity reservation with zero-progress fallback for dependent allocating sequences (such as `[APPEND s, RELEASE s]`), dependency-safe `Release`/`Unpin` bypass, stall detection, and state-versioned quota & OOM blocked-head memoization.
+   - Two-band priority aging with least-recently-served guarded ordering (bounding head wait to `max_starvation_ticks + (tenant_count - 1)` when all queued heads are feasible without contention, plus freeing/bypass ticks under capacity contention), weighted Deficit Round Robin (DRR) within the same effective-priority band (priority strictly dominates DRR), Jain's fairness index over all demanding tenants (returning `10_000` when all demanding tenants have zero served tokens), OOM capacity reservation with zero-progress fallback for dependent allocating sequences (such as `[APPEND s, RELEASE s]`), dependency-safe `Release`/`Unpin` bypass, stall detection, chain-scoped quota & OOM blocked-head memoization, and a deterministic Stage-7 trial-ingest walked-token work cap (`MAX_TRIAL_WALKED_TOKENS = 16 * MAX_TOTAL_TOKENS = 16_777_216`).
 2. **Multi-Tier `HBM -> DRAM -> NVMe` Eviction & Offload Simulator (`src/tiered.rs`)**:
    - Composes directly atop `Scheduler::apply_with_trace` (zero duplicated ingest logic).
    - Supports `Exclusive` and opportunistic warm-copy `Inclusive` tiering, `DemoteOnEvict`, `SelectivePrefixDepth`, and `WriteThrough` (`Inclusive` + `dram_capacity >= 1`) policies, `Lru` and `PrefixDepthLru` cold-tier eviction, idempotent `ColdTier::upsert` (safe at zero capacity), causal parent+token promotion verification, exact integer latency/bandwidth accounting, and 3-tier block conservation invariants.
@@ -51,7 +51,7 @@ rkv-sim bench --suite all --iterations 3
 |---:|---|
 | `0` | Success (`status: "ok"`, `error: null`) |
 | `2` | Stages 1–6: CLI usage/flags, I/O & byte cap, encoding, line framing/caps, header/JSONL/command parse, or `--verify-oracle` static bounds |
-| `3` | Stage 7: Runtime error (`ERR_OOM_ALL_PINNED`, `ERR_QUOTA_EXCEEDED`, `ERR_LIMIT_SIM_TICKS`, unknown/duplicate handle, limits, arithmetic overflow) with preserved pre-failure state |
+| `3` | Stage 7: Runtime error (`ERR_OOM_ALL_PINNED`, `ERR_QUOTA_EXCEEDED`, `ERR_LIMIT_SIM_TICKS`, `ERR_LIMIT_TRIAL_WORK`, unknown/duplicate handle, limits, arithmetic overflow) with preserved pre-failure state |
 | `4` | Stage 8: Invariant violation or oracle parity mismatch |
 
 In `compare` and `compare-jsonl`, Stage 8 (exit `4`) takes precedence over Stage 7 (exit `3`) across compared runs; top-level `error` comes from the primary variant failing at the winning stage. Non-UTF-8 `argv` is validated before subcommand dispatch and exits `2` with `rkv-sim/v1` `ERR_CLI_USAGE`.
@@ -96,7 +96,8 @@ Anti-DoS static, footprint & runtime work caps:
 - `arrival_tick <= 100_000`, `max_decode_tokens <= 4_096` per request, cumulative `max_decode_tokens <= 65_536`
 - `tick.count` in `1..=4_096`, cumulative explicit `tick.count <= 65_536`
 - Runtime simulation step ceiling `MAX_SIM_TICKS = 200_000` (`ERR_LIMIT_SIM_TICKS`)
-- Bounded invariant verification: `replay` and `compare-jsonl` run one full end-of-run (or on-error, preserving Stage-8-over-Stage-7 precedence) invariant pass per engine, visiting `<= total_slots` slots and hashing each live sealed block at most once, while OOM and quota blocked-head memoization prevents redundant full trial ingests on blocked tenant heads
+- Runtime tenant trial-ingest work ceiling `MAX_TRIAL_WALKED_TOKENS = 16 * MAX_TOTAL_TOKENS = 16_777_216` walked tokens per replay (`ERR_LIMIT_TRIAL_WORK`, Stage 7)
+- Bounded invariant verification & trial work: `replay` and `compare-jsonl` run one full end-of-run (or on-error, preserving Stage-8-over-Stage-7 precedence) invariant pass per engine, visiting `<= total_slots` slots and hashing each live sealed block at most once; chain-scoped quota and OOM blocked-head memoization avoids redundant trial ingests while cached preconditions hold, and `MAX_TRIAL_WALKED_TOKENS` fail-closes adversarial invalidation churn at Stage 7
 
 ## Input Hygiene & Bounds
 
